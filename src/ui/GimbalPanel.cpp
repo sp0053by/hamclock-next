@@ -1,5 +1,7 @@
 #include "GimbalPanel.h"
+#include "../core/Theme.h"
 #include "FontCatalog.h"
+#include "RenderUtils.h"
 #include <cmath>
 #include <cstdio>
 
@@ -8,8 +10,9 @@
 #endif
 
 GimbalPanel::GimbalPanel(int x, int y, int w, int h, FontManager &fontMgr,
+                         TextureManager &texMgr,
                          std::shared_ptr<RotatorDataStore> rotatorStore)
-    : Widget(x, y, w, h), fontMgr_(fontMgr),
+    : Widget(x, y, w, h), fontMgr_(fontMgr), texMgr_(texMgr),
       rotatorStore_(std::move(rotatorStore)) {}
 
 void GimbalPanel::update() {
@@ -35,15 +38,18 @@ void GimbalPanel::update() {
     if (hasRotator_) {
       az_ = rotData.azimuth;
       el_ = rotData.elevation;
+      flipActive_ = rotData.flipActive;
     } else if (hasSat_) {
       // Fall back to satellite prediction
       az_ = satAz_;
       el_ = satEl_;
+      flipActive_ = false;
     }
   } else if (hasSat_) {
     // No rotator configured, use satellite prediction
     az_ = satAz_;
     el_ = satEl_;
+    flipActive_ = false;
   }
 }
 
@@ -51,30 +57,50 @@ void GimbalPanel::render(SDL_Renderer *renderer) {
   if (!fontMgr_.ready())
     return;
 
+  ThemeColors themes = getThemeColors(theme_);
+
   // Background
-  SDL_SetRenderDrawColor(renderer, 20, 25, 25, 255); // Dark Slate tint
+  SDL_SetRenderDrawBlendMode(
+      renderer, (theme_ == "glass") ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
+  SDL_SetRenderDrawColor(renderer, themes.bg.r, themes.bg.g, themes.bg.b,
+                         themes.bg.a);
   SDL_Rect rect = {x_, y_, width_, height_};
   SDL_RenderFillRect(renderer, &rect);
-  SDL_SetRenderDrawColor(renderer, 80, 80, 80, 255);
+
+  // Border
+  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g,
+                         themes.border.b, themes.border.a);
   SDL_RenderDrawRect(renderer, &rect);
 
+  int titleH = 20;
+  auto *cat = fontMgr_.catalog();
+  cat->drawText(renderer, "Rotator", x_ + 10, y_ + 5, themes.accent,
+                FontStyle::MicroBold);
+
+  if (flipActive_) {
+    int upW = fontMgr_.getLogicalWidth("UPOVER", cat->ptSize(FontStyle::MicroBold));
+    cat->drawText(renderer, "UPOVER", x_ + width_ - upW - 10, y_ + 5,
+                  themes.warning, FontStyle::MicroBold);
+  }
+
   // Display status line (Rotator status or Sat name)
+  int statusY = y_ + titleH + 5;
   if (hasRotator_) {
     // Show rotator status
-    SDL_Color statusColor = rotatorConnected_ ? SDL_Color{0, 255, 0, 255}
-                                               : SDL_Color{255, 128, 0, 255};
+    SDL_Color statusColor = rotatorConnected_ ? themes.success : themes.warning;
     const char *statusText =
         rotatorConnected_ ? "ROTATOR CONNECTED" : "ROTATOR OFFLINE";
-    fontMgr_.drawText(renderer, statusText, x_ + width_ / 2, y_ + 10,
-                      statusColor, labelFontSize_, true, true);
+    cat->drawText(renderer, statusText, x_ + width_ / 2, statusY, statusColor,
+                  FontStyle::Fast, true);
   } else if (hasSat_) {
     // Show satellite name (prediction mode)
-    fontMgr_.drawText(renderer, predictor_->satName(), x_ + width_ / 2, y_ + 10,
-                      {0, 255, 0, 255}, labelFontSize_, true, true);
+    cat->drawText(renderer, predictor_->satName(), x_ + width_ / 2, statusY,
+                  themes.success, FontStyle::Fast, true);
   } else {
     // No data available
-    fontMgr_.drawText(renderer, "No Data", x_ + width_ / 2, y_ + height_ / 2,
-                      {150, 150, 150, 255}, labelFontSize_, false, true);
+    cat->drawText(renderer, "No Data", x_ + width_ / 2,
+                  y_ + titleH + (height_ - titleH) / 2, themes.textDim,
+                  FontStyle::Fast, true);
     return;
   }
 
@@ -82,21 +108,21 @@ void GimbalPanel::render(SDL_Renderer *renderer) {
   char buf[64];
   std::snprintf(buf, sizeof(buf), "AZ: %.1f%c", az_,
                 hasRotator_ ? '\xb0' : ' ');
-  fontMgr_.drawText(renderer, buf, 15 + x_, y_ + 35, {255, 255, 255, 255},
-                    valueFontSize_);
+  cat->drawText(renderer, buf, 15 + x_, y_ + 35, themes.text,
+                FontStyle::SmallBold);
 
   std::snprintf(buf, sizeof(buf), "EL: %.1f%c", el_,
                 hasRotator_ ? '\xb0' : ' ');
-  fontMgr_.drawText(renderer, buf, 15 + x_, y_ + 60, {255, 255, 255, 255},
-                    valueFontSize_);
+  cat->drawText(renderer, buf, 15 + x_, y_ + 60, themes.text,
+                FontStyle::SmallBold);
 
   // Show data source indicator
   const char *sourceText =
       hasRotator_ ? "Live" : (hasSat_ ? "Predicted" : "---");
   SDL_Color sourceColor =
-      hasRotator_ ? SDL_Color{0, 255, 255, 255} : SDL_Color{128, 128, 128, 255};
-  fontMgr_.drawText(renderer, sourceText, 15 + x_, y_ + 85, sourceColor,
-                    labelFontSize_);
+      hasRotator_ ? themes.info : themes.textDim;
+  cat->drawText(renderer, sourceText, 15 + x_, y_ + 85, sourceColor,
+                FontStyle::Fast);
 
   // If we have both rotator and satellite, show the difference
   if (hasRotator_ && hasSat_) {
@@ -110,8 +136,8 @@ void GimbalPanel::render(SDL_Renderer *renderer) {
       azDiff += 360;
 
     std::snprintf(buf, sizeof(buf), "Err: Az%.0f El%.0f", azDiff, elDiff);
-    fontMgr_.drawText(renderer, buf, 15 + x_, y_ + 105,
-                      {255, 200, 0, 255}, labelFontSize_ - 2);
+    cat->drawText(renderer, buf, 15 + x_, y_ + 105, themes.warning,
+                  FontStyle::Caption);
   }
 
   // Graphical indicator (Mechanical Crosshair) - Center-aligned in the
@@ -120,40 +146,54 @@ void GimbalPanel::render(SDL_Renderer *renderer) {
   int centerY = y_ + height_ - 50;
   int radius = 35;
 
-  // Outer circle (simple octagonal approximation)
-  SDL_SetRenderDrawColor(renderer, 60, 60, 60, 255);
-  for (int i = 0; i < 8; ++i) {
-    double a1 = i * (45.0 * M_PI / 180.0);
-    double a2 = (i + 1) * (45.0 * M_PI / 180.0);
-    SDL_RenderDrawLine(renderer, centerX + radius * std::cos(a1),
-                       centerY + radius * std::sin(a1),
-                       centerX + radius * std::cos(a2),
-                       centerY + radius * std::sin(a2));
+  // Outer circle (AA octagon approximation)
+  SDL_Texture *lineTex = texMgr_.get("line_aa");
+  {
+    static const int kSegs = 48;
+    SDL_FPoint pts[kSegs + 1];
+    for (int i = 0; i <= kSegs; ++i) {
+      double a = i * 2.0 * M_PI / kSegs;
+      pts[i] = {(float)(centerX + radius * std::cos(a)),
+                (float)(centerY + radius * std::sin(a))};
+    }
+    if (lineTex)
+      RenderUtils::drawPolylineTextured(renderer, lineTex, pts, kSegs + 1, 1.2f,
+                                        themes.textDim, false);
   }
 
   // Crosshair
-  SDL_SetRenderDrawColor(renderer, 50, 50, 50, 255);
-  SDL_RenderDrawLine(renderer, centerX - radius, centerY, centerX + radius,
-                     centerY);
-  SDL_RenderDrawLine(renderer, centerX, centerY - radius, centerX,
-                     centerY + radius);
+  {
+    SDL_FPoint hLine[] = {{(float)(centerX - radius), (float)centerY},
+                          {(float)(centerX + radius), (float)centerY}};
+    SDL_FPoint vLine[] = {{(float)centerX, (float)(centerY - radius)},
+                          {(float)centerX, (float)(centerY + radius)}};
+    if (lineTex) {
+      RenderUtils::drawPolylineTextured(renderer, lineTex, hLine, 2, 1.0f,
+                                        themes.textDim);
+      RenderUtils::drawPolylineTextured(renderer, lineTex, vLine, 2, 1.0f,
+                                        themes.textDim);
+    }
+  }
 
   // Azimuth indicator (North is 0, which is up/-Y in screen space)
   double azRad = (az_ - 90.0) * M_PI / 180.0;
   int tipX = centerX + static_cast<int>(std::cos(azRad) * radius);
   int tipY = centerY + static_cast<int>(std::sin(azRad) * radius);
-  SDL_SetRenderDrawColor(renderer, 255, 128, 0, 255);
-  SDL_RenderDrawLine(renderer, centerX, centerY, tipX, tipY);
-
-  // Add a small arrow head
-  // SDL_RenderFillRect(renderer, ...); // skip for simplicity
+  // Azimuth indicator needle (AA, bright orange)
+  {
+    SDL_FPoint needle[] = {{(float)centerX, (float)centerY},
+                           {(float)tipX, (float)tipY}};
+    if (lineTex)
+      RenderUtils::drawPolylineTextured(renderer, lineTex, needle, 2, 2.0f,
+                                        themes.accent);
+  }
 
   // Elevation bar (Vertical on the right)
   int barW = 8;
   int barH = 60;
   int barX = x_ + width_ - 20;
   int barY = y_ + height_ - 80;
-  SDL_SetRenderDrawColor(renderer, 40, 40, 40, 255);
+  SDL_SetRenderDrawColor(renderer, themes.rowStripe2.r, themes.rowStripe2.g, themes.rowStripe2.b, 255);
   SDL_Rect barBg = {barX, barY, barW, barH};
   SDL_RenderFillRect(renderer, &barBg);
 
@@ -162,13 +202,18 @@ void GimbalPanel::render(SDL_Renderer *renderer) {
     double normEl = (el_ + 90.0) / 180.0;
     int fillH = static_cast<int>(normEl * barH);
     SDL_Rect barFill = {barX, barY + barH - fillH, barW, 4}; // indicator line
-    SDL_SetRenderDrawColor(renderer, 0, 255, 255, 255);
+    SDL_SetRenderDrawColor(renderer, themes.info.r, themes.info.g, themes.info.b, 255);
     SDL_RenderFillRect(renderer, &barFill);
 
-    // Horizontal tick for 0 degrees
-    SDL_SetRenderDrawColor(renderer, 100, 100, 100, 255);
-    SDL_RenderDrawLine(renderer, barX - 2, barY + barH / 2, barX + barW + 2,
-                       barY + barH / 2);
+    // Horizontal tick for 0 degrees (AA)
+    {
+      SDL_FPoint tick[] = {
+          {(float)barX - 2.0f, (float)barY + (float)barH * 0.5f},
+          {(float)barX + (float)barW + 2.0f, (float)barY + (float)barH * 0.5f}};
+      if (lineTex)
+        RenderUtils::drawPolylineTextured(renderer, lineTex, tick, 2, 1.0f,
+                                          themes.textDim);
+    }
   }
 }
 
@@ -182,3 +227,10 @@ void GimbalPanel::onResize(int x, int y, int w, int h) {
     valueFontSize_ = cat->ptSize(FontStyle::SmallRegular);
   }
 }
+
+#include "WidgetRegistry.h"
+REGISTER_WIDGET("gimbal", "Gimbal", false, false, {
+  auto p = std::make_unique<GimbalPanel>(0, 0, 0, 0, deps.fontMgr, deps.texMgr, deps.rotatorStore);
+  p->setObserver(deps.appCfg.lat, deps.appCfg.lon);
+  return p;
+})

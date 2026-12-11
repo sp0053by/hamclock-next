@@ -1,5 +1,6 @@
 #include "ADIFPanel.h"
 #include "../core/Theme.h"
+#include "FontCatalog.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -34,23 +35,24 @@ std::string ADIFPanel::formatTime(const std::string &date,
 
 void ADIFPanel::renderStatsView(SDL_Renderer *renderer) {
   ThemeColors themes = getThemeColors(theme_);
+  auto *cat = fontMgr_.catalog();
 
   int pad = 8;
   int curY = y_ + pad;
 
-  fontMgr_.drawText(renderer, "ADIF Log Stats", x_ + pad, curY, themes.accent,
-                    10, true);
+  cat->drawText(renderer, "ADIF Log Stats", x_ + pad, curY, themes.accent,
+                FontStyle::MicroBold);
   curY += 16;
 
   if (!stats_.valid) {
-    fontMgr_.drawText(renderer, "No Log Found", x_ + width_ / 2,
-                      y_ + height_ / 2, themes.info, 12, false, true);
+    cat->drawText(renderer, "No Log Found", x_ + width_ / 2, y_ + height_ / 2,
+                  themes.info, FontStyle::Fast);
     return;
   }
 
   char buf[64];
   std::snprintf(buf, sizeof(buf), "Total QSOs: %d", stats_.totalQSOs);
-  fontMgr_.drawText(renderer, buf, x_ + pad, curY, themes.text, 11);
+  cat->drawText(renderer, buf, x_ + pad, curY, themes.text, FontStyle::UI);
   curY += 18;
 
   // Top Bands
@@ -59,40 +61,47 @@ void ADIFPanel::renderStatsView(SDL_Renderer *renderer) {
   std::sort(topBands.begin(), topBands.end(),
             [](auto &a, auto &b) { return a.second > b.second; });
 
-  fontMgr_.drawText(renderer, "Top Bands:", x_ + pad, curY, themes.info, 9);
+  cat->drawText(renderer, "Top Bands:", x_ + pad, curY, themes.info,
+                FontStyle::Caption);
   curY += 12;
   for (size_t i = 0; i < std::min((size_t)3, topBands.size()); ++i) {
     std::snprintf(buf, sizeof(buf), "%s: %d", topBands[i].first.c_str(),
                   topBands[i].second);
-    fontMgr_.drawText(renderer, buf, x_ + pad + 5, curY, themes.text, 10);
+    cat->drawText(renderer, buf, x_ + pad + 5, curY, themes.text,
+                  FontStyle::Micro);
     curY += 12;
   }
   curY += 5;
 
   // Latest Calls
-  fontMgr_.drawText(renderer, "Latest:", x_ + pad, curY, themes.info, 9);
+  cat->drawText(renderer, "Latest:", x_ + pad, curY, themes.info,
+                FontStyle::Caption);
   curY += 12;
   for (const auto &call : stats_.latestCalls) {
-    fontMgr_.drawText(renderer, call, x_ + pad + 5, curY, themes.accent, 10);
+    cat->drawText(renderer, call, x_ + pad + 5, curY, themes.accent,
+                  FontStyle::Micro);
     curY += 12;
   }
 }
 
 void ADIFPanel::renderLogView(SDL_Renderer *renderer) {
   ThemeColors themes = getThemeColors(theme_);
+  auto *cat = fontMgr_.catalog();
 
   int pad = 4;
   int headerY = y_ + pad;
 
   // Title with band/mode filter chips
-  fontMgr_.drawText(renderer, "Recent QSOs", x_ + pad, headerY, themes.accent,
-                    10, true);
+  cat->drawText(renderer, "Recent QSOs", x_ + pad, headerY, themes.accent,
+                FontStyle::MicroBold);
   // Filter chips (clickable): band on the right side of title row
-  char chipBuf[32];
-  std::snprintf(chipBuf, sizeof(chipBuf), "[%s %s]",
-                kFilterBands[filterBandIdx_], kFilterModes[filterModeIdx_]);
-  fontMgr_.drawText(renderer, chipBuf, x_ + width_ - pad, headerY, themes.info,
-                    9, true, false, true);
+  if (width_ > 130) {
+    char chipBuf[32];
+    std::snprintf(chipBuf, sizeof(chipBuf), "[%s %s]",
+                  kFilterBands[filterBandIdx_], kFilterModes[filterModeIdx_]);
+    cat->drawText(renderer, chipBuf, x_ + width_ - 65, headerY, themes.info,
+                  FontStyle::Caption);
+  }
   headerY += headerHeight_;
 
   // Build filtered QSO list
@@ -111,8 +120,8 @@ void ADIFPanel::renderLogView(SDL_Renderer *renderer) {
   }
 
   if (!stats_.valid || filtered.empty()) {
-    fontMgr_.drawText(renderer, "No QSOs Found", x_ + width_ / 2,
-                      y_ + height_ / 2, themes.info, 12, false, true);
+    cat->drawText(renderer, "No QSOs Found", x_ + width_ / 2, y_ + height_ / 2,
+                  themes.info, FontStyle::Fast, true);
     return;
   }
 
@@ -140,12 +149,18 @@ void ADIFPanel::renderLogView(SDL_Renderer *renderer) {
 
   // Column headers
   SDL_Color headerColor = themes.info;
-  fontMgr_.drawText(renderer, "Call", colCall, headerY, headerColor, 9, true);
-  fontMgr_.drawText(renderer, "Time", colTime, headerY, headerColor, 9, true);
-  fontMgr_.drawText(renderer, "Band", colBand, headerY, headerColor, 9, true);
-  fontMgr_.drawText(renderer, "Mode", colMode, headerY, headerColor, 9, true);
-  fontMgr_.drawText(renderer, "RST", colRST, headerY, headerColor, 9, true);
-  fontMgr_.drawText(renderer, "Grid", colGrid, headerY, headerColor, 9, true);
+  cat->drawText(renderer, "Call", colCall, headerY, headerColor,
+                FontStyle::Caption);
+  cat->drawText(renderer, "Time", colTime, headerY, headerColor,
+                FontStyle::Caption);
+  cat->drawText(renderer, "Band", colBand, headerY, headerColor,
+                FontStyle::Caption);
+  cat->drawText(renderer, "Mode", colMode, headerY, headerColor,
+                FontStyle::Caption);
+  cat->drawText(renderer, "RST", colRST, headerY, headerColor,
+                FontStyle::Caption);
+  cat->drawText(renderer, "Grid", colGrid, headerY, headerColor,
+                FontStyle::Caption);
 
   // Header separator line
   SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g,
@@ -171,27 +186,32 @@ void ADIFPanel::renderLogView(SDL_Renderer *renderer) {
     SDL_Color textColor = themes.text;
 
     // Callsign (highlighted)
-    fontMgr_.drawText(renderer, qso.callsign, colCall, rowY, themes.accent, 9);
+    cat->drawText(renderer, qso.callsign, colCall, rowY, themes.accent,
+                  FontStyle::Caption);
 
     // Time
     std::string timeStr = formatTime(qso.date, qso.time);
-    fontMgr_.drawText(renderer, timeStr, colTime, rowY, textColor, 9);
+    cat->drawText(renderer, timeStr, colTime, rowY, textColor,
+                  FontStyle::Caption);
 
     // Band
-    fontMgr_.drawText(renderer, qso.band, colBand, rowY, textColor, 9);
+    cat->drawText(renderer, qso.band, colBand, rowY, textColor,
+                  FontStyle::Caption);
 
     // Mode
-    fontMgr_.drawText(renderer, qso.mode, colMode, rowY, textColor, 9);
+    cat->drawText(renderer, qso.mode, colMode, rowY, textColor,
+                  FontStyle::Caption);
 
     // RST (sent/rcvd)
     std::string rstStr = qso.rstSent;
     if (!qso.rstRcvd.empty()) {
       rstStr += "/" + qso.rstRcvd;
     }
-    fontMgr_.drawText(renderer, rstStr, colRST, rowY, textColor, 9);
+    cat->drawText(renderer, rstStr, colRST, rowY, textColor, FontStyle::Caption);
 
     // Grid
-    fontMgr_.drawText(renderer, qso.gridsquare, colGrid, rowY, textColor, 9);
+    cat->drawText(renderer, qso.gridsquare, colGrid, rowY, textColor,
+                  FontStyle::Caption);
 
     rowY += rowHeight_;
   }
@@ -226,20 +246,7 @@ void ADIFPanel::render(SDL_Renderer *renderer) {
   if (!fontMgr_.ready())
     return;
 
-  ThemeColors themes = getThemeColors(theme_);
-
-  // Background
-  SDL_SetRenderDrawBlendMode(
-      renderer, (theme_ == "glass") ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
-  SDL_SetRenderDrawColor(renderer, themes.bg.r, themes.bg.g, themes.bg.b,
-                         themes.bg.a);
-  SDL_Rect rect = {x_, y_, width_, height_};
-  SDL_RenderFillRect(renderer, &rect);
-
-  // Border
-  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g,
-                         themes.border.b, themes.border.a);
-  SDL_RenderDrawRect(renderer, &rect);
+  renderChrome(renderer);
 
   // Render appropriate view
   if (showLogView_) {
@@ -283,30 +290,39 @@ void ADIFPanel::onMouseMove(int mx, int my) {
   }
 }
 
-bool ADIFPanel::onMouseUp(int mx, int my, Uint16 /*mod*/) {
+bool ADIFPanel::onMouseUp(int mx, int my, Uint16 /*mod*/, int clicks) {
   if (draggingScrollbar_) {
     draggingScrollbar_ = false;
     return true;
   }
 
-  // Click in header row: left half cycles band filter, right half cycles mode
-  if (my >= y_ && my < y_ + headerHeight_) {
-    if (mx < x_ + width_ / 2) {
-      // Count filter bands
-      int n = 0;
-      while (kFilterBands[n])
-        n++;
-      filterBandIdx_ = (filterBandIdx_ + 1) % n;
-    } else {
-      int n = 0;
-      while (kFilterModes[n])
-        n++;
-      filterModeIdx_ = (filterModeIdx_ + 1) % n;
+  // Click in header row: check if in the filter box (chip)
+  if (showLogView_ && my >= y_ && my < y_ + headerHeight_) {
+    int chipX = x_ + width_ - 65;
+    char chipBuf[32];
+    std::snprintf(chipBuf, sizeof(chipBuf), "[%s %s]",
+                  kFilterBands[filterBandIdx_], kFilterModes[filterModeIdx_]);
+    int chipW = fontMgr_.getLogicalWidth(chipBuf, 9, true);
+
+    if (mx >= chipX && mx < chipX + chipW) {
+      if (mx < chipX + chipW / 2) {
+        // Left half of chip cycles band
+        int n = 0;
+        while (kFilterBands[n])
+          n++;
+        filterBandIdx_ = (filterBandIdx_ + 1) % n;
+      } else {
+        // Right half of chip cycles mode
+        int n = 0;
+        while (kFilterModes[n])
+          n++;
+        filterModeIdx_ = (filterModeIdx_ + 1) % n;
+      }
+      scrollOffset_ = 0;
+      store_->setFilters(kFilterBands[filterBandIdx_],
+                         kFilterModes[filterModeIdx_]);
+      return true;
     }
-    scrollOffset_ = 0;
-    store_->setFilters(kFilterBands[filterBandIdx_],
-                       kFilterModes[filterModeIdx_]);
-    return true;
   }
 
   // Check if clicking on scrollbar to start drag
@@ -326,3 +342,8 @@ bool ADIFPanel::onMouseUp(int mx, int my, Uint16 /*mod*/) {
 
   return false;
 }
+
+#include "WidgetRegistry.h"
+REGISTER_WIDGET("adif", "ADIF Log", false, false, {
+  return std::make_unique<ADIFPanel>(0, 0, 0, 0, deps.fontMgr, deps.adifStore);
+})

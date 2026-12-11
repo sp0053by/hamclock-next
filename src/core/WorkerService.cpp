@@ -8,7 +8,9 @@ WorkerService &WorkerService::getInstance() {
 }
 
 WorkerService::WorkerService() {
-  const size_t num_threads = 2; // A small pool for embedded devices
+  size_t num_threads = std::thread::hardware_concurrency();
+  if (num_threads < 2) num_threads = 2;
+  if (num_threads > 4) num_threads = 4; // Cap for memory/cpu safety on Pi
   workers_.reserve(num_threads);
   for (size_t i = 0; i < num_threads; ++i) {
     workers_.emplace_back([this] { this->workerLoop(); });
@@ -72,14 +74,20 @@ void WorkerService::stop() {
   {
     std::unique_lock<std::mutex> lock(queueMutex_);
     if (shouldStop_) {
-        return;
+      return;
     }
     shouldStop_ = true;
   }
+  LOG_I("WorkerService", "Stopping background threads...");
   condition_.notify_all();
-  for (std::thread &worker : workers_) {
-    if (worker.joinable()) {
-      worker.join();
+
+  for (size_t i = 0; i < workers_.size(); ++i) {
+    if (workers_[i].joinable()) {
+      LOG_D("WorkerService", "Joining worker thread {}...", i);
+      // We don't have a native std::thread join-with-timeout in C++17,
+      // but we've signaled shouldStop_ so it should return quickly.
+      workers_[i].join();
     }
   }
+  LOG_I("WorkerService", "All worker threads joined.");
 }

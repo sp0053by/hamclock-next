@@ -68,6 +68,34 @@ public:
 #endif
   }
 
+  // Portable timezone abbreviation (e.g. "EDT", "PST") from a local struct tm.
+  // Returns the short abbreviation used by the OS for the current timezone/DST state.
+  static std::string portable_tzabbr(const struct tm &local) {
+#if defined(_WIN32)
+    // _tzname[0] = standard, _tzname[1] = DST
+    return (local.tm_isdst > 0) ? _tzname[1] : _tzname[0];
+#else
+#if defined(__GLIBC__) || defined(__APPLE__)
+    if (local.tm_zone && local.tm_zone[0])
+      return local.tm_zone;
+#endif
+    return tzname[local.tm_isdst > 0 ? 1 : 0];
+#endif
+  }
+
+  // Portable UTC offset in seconds (positive = east of GMT)
+  static long portable_utcoffset(const std::time_t *t, struct tm *local) {
+#if defined(_WIN32)
+    struct tm gmt;
+    portable_gmtime(t, &gmt);
+    gmt.tm_isdst = -1;
+    std::time_t t_gmt_as_local = std::mktime(&gmt);
+    return static_cast<long>(*t - t_gmt_as_local);
+#else
+    return local->tm_gmtoff;
+#endif
+  }
+
   // Calculate the sub-solar point for a given UTC time.
   static SubSolarPoint sunPosition(std::chrono::system_clock::time_point tp) {
     std::time_t t = std::chrono::system_clock::to_time_t(tp);
@@ -360,5 +388,139 @@ public:
     az = std::atan2(y, x) + kPi; // 0 is North, clockwise
     az = std::fmod(az * kRad2Deg + 360.0, 360.0);
     el *= kRad2Deg;
+  }
+
+  // Calculate Greenwich Sidereal Time (GST) in hours [0, 24)
+  // t: system_clock time_point
+  static double calculateGST(std::chrono::system_clock::time_point tp) {
+    std::time_t t = std::chrono::system_clock::to_time_t(tp);
+    std::tm utc{};
+    portable_gmtime(&t, &utc);
+
+    // Julian Date
+    // Simplified J2000 calculation
+    int y = utc.tm_year + 1900;
+    int m = utc.tm_mon + 1;
+    int d = utc.tm_mday;
+    double ut = utc.tm_hour + utc.tm_min / 60.0 + utc.tm_sec / 3600.0;
+
+    if (m <= 2) {
+      y -= 1;
+      m += 12;
+    }
+    int A = y / 100;
+    int B = 2 - A + A / 4;
+    double JD = static_cast<int>(365.25 * (y + 4716)) +
+                static_cast<int>(30.6001 * (m + 1)) + d + B - 1524.5;
+    
+    double D0 = JD - 2451545.0; // Days since J2000.0
+    double T = D0 / 36525.0;
+
+    // GMST at 0h UT
+    double GMST0 = 6.697374558 + 2400.051336 * T + 0.000025862 * T * T;
+    
+    // GMST at UT
+    double GMST = GMST0 + 1.00273790935 * ut;
+    
+    while (GMST >= 24.0) GMST -= 24.0;
+    while (GMST < 0.0) GMST += 24.0;
+    
+    return GMST;
+  }
+
+  // Calculate Parallactic Angle (q)
+  // lat: observer latitude (degrees)
+  // lon: observer longitude (degrees)
+  // ra: object RA (hours)
+  // dec: object Dec (degrees)
+  // time: UTC time
+  // Returns degrees
+  static double calculateParallacticAngle(double lat, double lon, double ra, double dec, std::chrono::system_clock::time_point time) {
+    double gst = calculateGST(time);
+    double lst = gst + lon / 15.0; // Local Sidereal Time (hours)
+    while (lst >= 24.0) lst -= 24.0;
+    while (lst < 0.0) lst += 24.0;
+
+    double ha = (lst - ra) * 15.0; // Hour Angle (degrees)
+    while (ha >= 180.0) ha -= 360.0;
+    while (ha < -180.0) ha += 360.0;
+
+    double phi = lat * kDeg2Rad;
+    double h = ha * kDeg2Rad;
+    double d = dec * kDeg2Rad;
+
+    double y = std::sin(h);
+    double x = std::tan(phi) * std::cos(d) - std::sin(d) * std::cos(h);
+    return std::atan2(y, x) * kRad2Deg;
+  }
+
+  // Low-precision moon azimuth and elevation for a given observer and UTC time.
+  // Based on Jean Meeus "Astronomical Algorithms" chapter 22 simplified.
+  // az and el are in degrees. Accuracy: ~1-2 degrees.
+  static void moonAzEl(double obsLat, double obsLon, std::time_t utc,
+                       double &az, double &el) {
+    // Julian date
+    double JD = utc / 86400.0 + 2440587.5;
+    double T = (JD - 2451545.0) / 36525.0; // Julian centuries from J2000.0
+
+    // Moon's mean quantities (degrees)
+    double L0 = std::fmod(218.3164477 + 481267.88123421 * T, 360.0);
+    double M  = std::fmod(357.5291092 + 35999.0502909 * T, 360.0); // Sun anomaly
+    double Mp = std::fmod(134.9633964 + 477198.8675055 * T, 360.0); // Moon anomaly
+    double D  = std::fmod(297.8501921 + 445267.1114034 * T, 360.0); // Moon elongation
+    double F  = std::fmod(93.2720950  + 483202.0175233 * T, 360.0); // Lat arg
+
+    // Convert to radians
+    auto r = [](double d) { return d * 3.14159265358979 / 180.0; };
+
+    // Longitude correction (major terms, degrees)
+    double dL = 6.289 * std::sin(r(Mp))
+              + 1.274 * std::sin(r(2*D - Mp))
+              + 0.658 * std::sin(r(2*D))
+              + 0.214 * std::sin(r(2*Mp))
+              - 0.186 * std::sin(r(M))
+              - 0.114 * std::sin(r(2*F));
+
+    // Latitude correction (major terms, degrees)
+    double dB = 5.128 * std::sin(r(F))
+              + 0.281 * std::sin(r(Mp + F))
+              - 0.280 * std::sin(r(Mp - F))
+              - 0.173 * std::sin(r(2*D - F));
+
+    double moonLon = L0 + dL; // Ecliptic longitude (deg)
+    double moonLat = dB;       // Ecliptic latitude (deg)
+
+    // Convert ecliptic to equatorial (J2000.0 obliquity ~23.439)
+    double eps = 23.439 - 0.013 * T; // approximate
+    double sinEps = std::sin(r(eps)), cosEps = std::cos(r(eps));
+    double sinLon = std::sin(r(moonLon)), cosLon = std::cos(r(moonLon));
+    double sinLat = std::sin(r(moonLat)), cosLat = std::cos(r(moonLat));
+
+    double ra_rad  = std::atan2(sinLon * cosEps - sinLat / cosLat * sinEps, cosLon);
+    double dec_rad = std::asin(sinLat * cosEps + cosLat * sinEps * sinLon);
+    double ra_h    = std::fmod(ra_rad * 180.0 / 3.14159265358979 / 15.0 + 24.0, 24.0);
+    double dec_deg = dec_rad * 180.0 / 3.14159265358979;
+
+    // Local Sidereal Time
+    double GST = calculateGST(std::chrono::system_clock::from_time_t(utc));
+    double LST = std::fmod(GST + obsLon / 15.0 + 48.0, 24.0);
+    double HA_deg = (LST - ra_h) * 15.0; // Hour angle in degrees
+
+    // Altitude and azimuth
+    double phi = r(obsLat);
+    double ha  = r(HA_deg);
+    double dec = r(dec_deg);
+
+    double sinAlt = std::sin(phi) * std::sin(dec) +
+                    std::cos(phi) * std::cos(dec) * std::cos(ha);
+    double alt = std::asin(std::max(-1.0, std::min(1.0, sinAlt)));
+
+    double cosAz = (std::sin(dec) - std::sin(phi) * sinAlt) /
+                   (std::cos(phi) * std::cos(alt));
+    double azRad = std::acos(std::max(-1.0, std::min(1.0, cosAz)));
+    if (std::sin(ha) > 0.0) azRad = 2.0 * 3.14159265358979 - azRad;
+
+    az = azRad * 180.0 / 3.14159265358979;
+    el = alt * 180.0 / 3.14159265358979;
   }
 };

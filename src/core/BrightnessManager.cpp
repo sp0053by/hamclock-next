@@ -1,16 +1,23 @@
 #include "BrightnessManager.h"
 #include "Logger.h"
+#include "../services/LTR329Provider.h"
 
 #include <chrono>
 #include <ctime>
 #include <fcntl.h>
 #include <fstream>
+#ifdef __linux__
+#include <glob.h>
 #include <unistd.h>
+#endif
 
 BrightnessManager::BrightnessManager() {}
 
 bool BrightnessManager::init() {
-#ifndef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__)
+  available_ = false;
+  return false;
+#else
   if (!detectBrightnessPath()) {
     LOG_W("Brightness", "No brightness control found");
     available_ = false;
@@ -34,15 +41,14 @@ bool BrightnessManager::init() {
     available_ = true;
     return true;
   }
-#endif
-
   available_ = false;
   return false;
+#endif
 }
 
 bool BrightnessManager::detectBrightnessPath() {
-#ifndef __EMSCRIPTEN__
-  // Common brightness control paths (RPi, x86 laptops, DSI displays)
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+  // 1. Try hardcoded common paths first
   const char *paths[] = {"/sys/class/backlight/rpi_backlight/brightness",
                          "/sys/class/backlight/10-0045/brightness",
                          "/sys/class/backlight/6-0045/brightness",
@@ -53,22 +59,37 @@ bool BrightnessManager::detectBrightnessPath() {
   for (int i = 0; paths[i] != nullptr; i++) {
     if (access(paths[i], W_OK) == 0) {
       brightnessPath_ = paths[i];
-
-      // Construct max_brightness path
       std::string dir = brightnessPath_.substr(0, brightnessPath_.rfind('/'));
       maxBrightnessPath_ = dir + "/max_brightness";
-
       LOG_I("Brightness", "Detected control: {}", brightnessPath_);
       return true;
     }
   }
+
+  // 2. Comprehensive glob search for any backlight control
+#if !defined(__ANDROID__)
+  glob_t g;
+  if (glob("/sys/class/backlight/*/brightness", 0, nullptr, &g) == 0) {
+    for (size_t i = 0; i < g.gl_pathc; i++) {
+      if (access(g.gl_pathv[i], W_OK) == 0) {
+        brightnessPath_ = g.gl_pathv[i];
+        std::string dir = brightnessPath_.substr(0, brightnessPath_.rfind('/'));
+        maxBrightnessPath_ = dir + "/max_brightness";
+        LOG_I("Brightness", "Detected control (via glob): {}", brightnessPath_);
+        globfree(&g);
+        return true;
+      }
+    }
+    globfree(&g);
+  }
+#endif
 #endif
 
   return false;
 }
 
 bool BrightnessManager::setBrightness(int percent) {
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__)
   if (!available_) {
     return false;
   }
@@ -87,6 +108,8 @@ bool BrightnessManager::setBrightness(int percent) {
     LOG_I("Brightness", "Set to {}% ({})", percent, value);
     return true;
   }
+#else
+  (void)percent;
 #endif
 
   return false;
@@ -105,29 +128,47 @@ int BrightnessManager::getBrightness() const {
 }
 
 void BrightnessManager::setDimTime(int hour, int minute) {
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__)
   dimHour_ = hour;
   dimMinute_ = minute;
   LOG_I("Brightness", "Dim time set to {:02d}:{:02d}", hour, minute);
+#else
+  (void)hour;
+  (void)minute;
 #endif
 }
 
 void BrightnessManager::setBrightTime(int hour, int minute) {
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__)
   brightHour_ = hour;
   brightMinute_ = minute;
   LOG_I("Brightness", "Bright time set to {:02d}:{:02d}", hour, minute);
+#else
+  (void)hour;
+  (void)minute;
 #endif
 }
 
 void BrightnessManager::update() {
-#ifndef __EMSCRIPTEN__
-  if (!available_ || !scheduleEnabled_) {
+#if !defined(__EMSCRIPTEN__)
+  if (!available_) {
     return;
   }
 
-  bool shouldDim = shouldBeDimmed();
-  int targetPercent = shouldDim ? dimLevel_ : 100;
+  int targetPercent = 100;
+
+  // LTR329 auto-dim takes priority over schedule when enabled and sensor is ready
+  if (ltr329AutoDim_ && ltr329_ && ltr329_->isAvailable()) {
+    float lux = ltr329_->getLux();
+    // Linear map: 0 lux -> dimLevel_%, 20000+ lux -> 100%
+    static constexpr float kMaxLux = 20000.0f;
+    float ratio = lux / kMaxLux;
+    if (ratio > 1.0f) ratio = 1.0f;
+    targetPercent = dimLevel_ + static_cast<int>((100 - dimLevel_) * ratio);
+  } else if (scheduleEnabled_) {
+    bool shouldDim = shouldBeDimmed();
+    targetPercent = shouldDim ? dimLevel_ : 100;
+  }
 
   // Only change if different from current
   if (targetPercent != currentPercent_) {
@@ -165,7 +206,7 @@ bool BrightnessManager::shouldBeDimmed() const {
 }
 
 bool BrightnessManager::writeBrightness(int value) {
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__)
   std::ofstream file(brightnessPath_);
   if (!file.is_open()) {
     LOG_E("Brightness", "Failed to open {} for writing", brightnessPath_);
@@ -182,12 +223,13 @@ bool BrightnessManager::writeBrightness(int value) {
 
   return true;
 #else
+  (void)value;
   return false;
 #endif
 }
 
 int BrightnessManager::readBrightness() const {
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__)
   std::ifstream file(brightnessPath_);
   if (!file.is_open()) {
     LOG_E("Brightness", "Failed to open {} for reading", brightnessPath_);

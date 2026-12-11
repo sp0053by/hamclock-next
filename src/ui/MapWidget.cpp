@@ -4,27 +4,34 @@
 #endif
 #endif
 #include "MapWidget.h"
-#include "PaneContainer.h"
+#include "../core/AsteroidPropagator.h"
 #include "../core/Astronomy.h"
+#include "../core/BeaconData.h"
 #include "../core/Constants.h"
 #include "../core/LiveSpotData.h"
 #include "../core/Logger.h"
 #include "../core/PropEngine.h"
+#include "../core/VoacapEngine.h"
+#include "../core/StringUtils.h"
 #include "../core/WorkerService.h"
+#include "../core/WorldBorders.h"
+#include "../services/AsteroidProvider.h"
 #include "../services/BeaconProvider.h"
-#include "../core/BeaconData.h"
-#include "../services/CloudProvider.h"
-#include "../services/WxMbProvider.h"
+#include "../services/GribCloudProvider.h"
 #include "../services/IonosondeProvider.h"
-#include "../services/MufRtProvider.h"
+#include "../services/WxMbProvider.h"
 #include "EmbeddedIcons.h"
+#include "FontCatalog.h"
+#include "PaneContainer.h"
 #include "RenderUtils.h"
+#include "../core/ConfigManager.h"
 #include <fmt/core.h>
 
 #include <algorithm>
 
 #include <SDL_video.h>
 #include <chrono>
+#include <ctime>
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -50,6 +57,18 @@ static const RobinsonCoeff robinson_coeffs[] = {
     {0.7986, 0.7346}, {0.7597, 0.7903}, {0.7186, 0.8435}, {0.6732, 0.8936},
     {0.6213, 0.9394}, {0.5722, 0.9761}, {0.5322, 1.0000}};
 
+float MapWidget::getRobinsonXCoeff(double lat) {
+  double abs_lat = std::abs(lat);
+  if (abs_lat > 90.0)
+    abs_lat = 90.0;
+  int idx = static_cast<int>(abs_lat / 5.0);
+  if (idx >= 18)
+    idx = 17;
+  double remainder = (abs_lat - idx * 5.0) / 5.0;
+  return robinson_coeffs[idx].x +
+         (robinson_coeffs[idx + 1].x - robinson_coeffs[idx].x) * remainder;
+}
+
 static void projectRobinson(double lat, double lon, double &nx, double &ny) {
   double abs_lat = std::abs(lat);
   if (abs_lat > 90.0)
@@ -59,18 +78,19 @@ static void projectRobinson(double lat, double lon, double &nx, double &ny) {
     idx = 17;
   double remainder = (abs_lat - idx * 5.0) / 5.0;
 
-  double x_coeff =
-      robinson_coeffs[idx].x +
-      (robinson_coeffs[idx + 1].x - robinson_coeffs[idx].x) * remainder;
+  double x_coeff = MapWidget::getRobinsonXCoeff(lat);
   double y_coeff =
       robinson_coeffs[idx].y +
       (robinson_coeffs[idx + 1].y - robinson_coeffs[idx].y) * remainder;
 
-  nx = (lon / 180.0) * x_coeff;        // [-1, 1]
-  ny = (lat < 0) ? -y_coeff : y_coeff; // [-1, 1]
+  nx = (lon / 180.0) * x_coeff;  // [-1, 1]
+  ny = (lat < 0) ? -y_coeff : y_coeff;  // [-1, 1]
 }
 
-static void inverseRobinson(double nx, double ny, double &lat, double &lon) {
+static bool inverseRobinson(double nx, double ny, double &lat, double &lon) {
+  if (std::abs(ny) > 1.0)
+    return false;
+
   double low = -90.0, high = 90.0;
   for (int i = 0; i < 20; ++i) {
     double mid = (low + high) / 2.0;
@@ -87,25 +107,89 @@ static void inverseRobinson(double nx, double ny, double &lat, double &lon) {
   int idx = static_cast<int>(abs_lat / 5.0);
   if (idx >= 18)
     idx = 17;
-  double remainder = (abs_lat - idx * 5.0) / 5.0;
-  double x_coeff =
-      robinson_coeffs[idx].x +
-      (robinson_coeffs[idx + 1].x - robinson_coeffs[idx].x) * remainder;
+  double x_coeff = MapWidget::getRobinsonXCoeff(lat);
   if (x_coeff < 0.01)
     x_coeff = 0.01;
+
+  bool inside = (std::abs(nx) <= x_coeff);
   lon = (nx / x_coeff) * 180.0;
   if (lon > 180.0)
     lon = 180.0;
   if (lon < -180.0)
     lon = -180.0;
+  return inside;
+}
+
+// Azimuthal equidistant projection helpers (all angles in degrees)
+// nx, ny are normalized to [-1, 1] where 1.0 == π radians from center.
+void projectAzimuthal(double lat, double lon, double lat0, double lon0,
+                      double &nx, double &ny) {
+  const double D = M_PI / 180.0;
+  double phi = lat * D, phi0 = lat0 * D;
+  double dlon = (lon - lon0) * D;
+  double cos_c = std::clamp(
+      sin(phi0) * sin(phi) + cos(phi0) * cos(phi) * cos(dlon), -1.0, 1.0);
+  double c = acos(cos_c);
+  if (c < 1e-10) {
+    nx = 0;
+    ny = 0;
+    return;
+  }
+  if (c > M_PI - 1e-10) {
+    // Antipode - map to a point outside the unit circle so it's filtered or
+    // masked
+    nx = 2.0;
+    ny = 0.0;
+    return;
+  }
+  double k = c / sin(c);
+  nx = k * cos(phi) * sin(dlon) / M_PI;
+  ny = k * (cos(phi0) * sin(phi) - sin(phi0) * cos(phi) * cos(dlon)) / M_PI;
+}
+
+static bool inverseAzimuthal(double nx, double ny, double lat0, double lon0,
+                             double &lat, double &lon) {
+  const double D = M_PI / 180.0;
+  double phi0 = lat0 * D, lam0 = lon0 * D;
+  double x = nx * M_PI, y = ny * M_PI;
+  double rho = sqrt(x * x + y * y);
+  if (rho > M_PI)
+    return false;  // outside the globe disk
+  if (rho < 1e-10) {
+    lat = lat0;
+    lon = lon0;
+    return true;
+  }
+  double c = rho;
+  double phi = asin(
+      std::clamp(cos(c) * sin(phi0) + y * sin(c) * cos(phi0) / rho, -1.0, 1.0));
+  double lam = lam0 + atan2(x * sin(c),
+                            rho * cos(phi0) * cos(c) - y * sin(phi0) * sin(c));
+  lat = phi / D;
+  lon = lam / D;
+  while (lon > 180.0) lon -= 360.0;
+  while (lon < -180.0) lon += 360.0;
+  return true;
 }
 
 MapWidget::MapWidget(int x, int y, int w, int h, TextureManager &texMgr,
                      FontManager &fontMgr, NetworkManager &netMgr,
                      std::shared_ptr<HamClockState> state, AppConfig &config)
-    : Widget(x, y, w, h), texMgr_(texMgr), fontMgr_(fontMgr), netMgr_(netMgr),
-      state_(std::move(state)), config_(config) {
-
+    : Widget(x, y, w, h),
+      texMgr_(texMgr),
+      fontMgr_(fontMgr),
+      netMgr_(netMgr),
+      state_(std::move(state)),
+      lastPosUpdateMs_(0),
+      lastSatTrackUpdateMs_(0),
+      config_(config),
+      lastMufUpdateMs_(0),
+      wxLastCheckMs_(0),
+      lastPropUpdateMs_(0),
+      lastPropProj_(""),
+      lastPropMapRect_({0, 0, 0, 0}),
+      lastPropCenterLon_(-999.0),
+      lastMapCenterLon_(-999.0) {
   const char *driver = SDL_GetCurrentVideoDriver();
   LOG_D("MapWidget", "SDL Video Driver: {}", driver ? driver : "unknown");
 
@@ -116,41 +200,196 @@ MapWidget::MapWidget(int x, int y, int w, int h, TextureManager &texMgr,
           "KMSDRM detected, enabling night overlay compatibility path.");
   }
 
-  // Initialize WxMbProvider
-  wxmb_ = std::make_unique<WxMbProvider>(netMgr_);
+  // Initialize WxMbProvider and GribCloudProvider
+  wxmb_ = std::make_shared<WxMbProvider>(netMgr_);
+  gribCloud_ = std::make_shared<GribCloudProvider>(netMgr_);
 
   // Initialize MapViewMenu
   mapViewMenu_ = std::make_unique<MapViewMenu>(fontMgr);
-  mapViewMenu_->setTheme(config.theme);
+  setTheme(config.theme);
 
   // Initialize map rectangle
   recalcMapRect();
 }
-
-  MapWidget::~MapWidget() {
-    MemoryMonitor::getInstance().destroyTexture(nightOverlayTexture_);
-    MemoryMonitor::getInstance().destroyTexture(propTexture_);
+void MapWidget::setTheme(const std::string &theme) {
+  Widget::setTheme(theme);
+  if (mapViewMenu_) {
+    mapViewMenu_->setTheme(theme);
+  }
+  // Invalidate tooltip cache to pick up new colors
+  if (tooltip_.cachedTexture) {
     MemoryMonitor::getInstance().destroyTexture(tooltip_.cachedTexture);
+    tooltip_.cachedTexture = nullptr;
+    tooltip_.cachedText.clear();
   }
+}
+void MapWidget::setMetric(bool metric) { Widget::setMetric(metric); }
+void MapWidget::onFontChanged() {
+  if (mapViewMenu_) {
+    mapViewMenu_->onFontChanged();
+  }
+  // Invalidate tooltip cache to pick up new font metrics
+  if (tooltip_.cachedTexture) {
+    MemoryMonitor::getInstance().destroyTexture(tooltip_.cachedTexture);
+    tooltip_.cachedTexture = nullptr;
+    tooltip_.cachedText.clear();
+  }
+}
+
+void MapWidget::resetMap() {
+  config_.mapZoom = 1.0;
+  config_.mapPanX = 0;
+  config_.mapPanY = 0;
+  mapVerts_.clear();
+  gridDirty_ = true;
+  borderDirty_ = true;
+  greatCircleDirty_ = true;
+  satTrackDirty_ = true;
+  asteroidTrackDirty_ = true;
+  wxVerts_.clear();
+  if (wxmb_)
+    wxmb_->invalidate();
+}
+
+void MapWidget::showDEMenu(int mx, int my) {
+  if (mapViewMenu_->isVisible())
+    return;
+
+  double lat, lon;
+  if (!screenToLatLon(mx, my, lat, lon)) {
+    deMenuVisible_ = false;
+    return;
+  }
+
+  deMenuVisible_ = true;
+  deMenuLat_ = lat;
+  deMenuLon_ = lon;
+
+  // Size the menu
+  int menuW = 110;
+  int menuH = 30;
+  deMenuRect_ = {mx, my, menuW, menuH};
+
+  // Boundary check
+  if (deMenuRect_.x + deMenuRect_.w > HamClock::LOGICAL_WIDTH)
+    deMenuRect_.x -= deMenuRect_.w;
+  if (deMenuRect_.y + deMenuRect_.h > HamClock::LOGICAL_HEIGHT)
+    deMenuRect_.y -= deMenuRect_.h;
+}
+
+MapWidget::~MapWidget() {
+  // Signal any in-flight WorkerService ground-track task to exit early rather
+  // than dereference the now-dangling predictor_.
+  trackAlive_->store(false, std::memory_order_release);
+  MemoryMonitor::getInstance().destroyTexture(mufRtTexture_);
+  MemoryMonitor::getInstance().destroyTexture(propTexture_);
+  MemoryMonitor::getInstance().destroyTexture(auroraTexture_);
+  MemoryMonitor::getInstance().destroyTexture(tooltip_.cachedTexture);
+  if (wxFillTex_)
+    MemoryMonitor::getInstance().destroyTexture(wxFillTex_);
+  if (gribCloudFillTex_)
+    MemoryMonitor::getInstance().destroyTexture(gribCloudFillTex_);
+}
 void MapWidget::recalcMapRect() {
-  int mapW = width_;
-  int mapH = mapW / 2;
-  if (mapH > height_) {
-    mapH = height_;
-    mapW = mapH * 2;
+  if (config_.projection == "azimuthal") {
+    // Circular projection fits in a square
+    int side = std::min(width_, height_);
+    mapRect_.w = side;
+    mapRect_.h = side;
+    mapRect_.x = x_ + (width_ - side) / 2;
+    mapRect_.y = y_ + (height_ - side) / 2;
+  } else if (config_.projection == "dual_azimuthal") {
+    // Two side-by-side circles — use full widget area so overlay code works
+    mapRect_.x = x_;
+    mapRect_.y = y_;
+    mapRect_.w = width_;
+    mapRect_.h = height_;
+  } else {
+    int mapW = width_;
+    int mapH = mapW / 2;
+    if (mapH > height_) {
+      mapH = height_;
+      mapW = mapH * 2;
+    }
+    mapRect_.x = x_ + (width_ - mapW) / 2;
+    mapRect_.y = y_ + (height_ - mapH) / 2;
+    mapRect_.w = mapW;
+    mapRect_.h = mapH;
   }
-  mapRect_.x = x_ + (width_ - mapW) / 2;
-  mapRect_.y = y_ + (height_ - mapH) / 2;
-  mapRect_.w = mapW;
-  mapRect_.h = mapH;
 }
 
 SDL_FPoint MapWidget::latLonToScreen(double lat, double lon) const {
+  if (config_.projection == "equirectangular") {
+    double dLon = lon - config_.mapCenterLon;
+    while (dLon > 180.0) dLon -= 360.0;
+    while (dLon < -180.0) dLon += 360.0;
+    // Clamp coordinates to [0, 1] range to avoid edge sampling artifacts
+    double nx = (dLon + 180.0) / 360.0;
+    double ny = (90.0 - lat) / 180.0;
+    float px = static_cast<float>(mapRect_.x + nx * mapRect_.w);
+    float py = static_cast<float>(mapRect_.y + ny * mapRect_.h);
+    if (config_.mapZoom > 1.0) {
+      float cx = mapRect_.x + mapRect_.w * 0.5f;
+      float cy = mapRect_.y + mapRect_.h * 0.5f;
+      px = (px - cx) * (float)config_.mapZoom + cx + (float)config_.mapPanX;
+      py = (py - cy) * (float)config_.mapZoom + cy + (float)config_.mapPanY;
+    }
+    return {px, py};
+  }
   if (config_.projection == "robinson") {
+    double centeredLon = lon - config_.mapCenterLon;
+    while (centeredLon > 180.0) centeredLon -= 360.0;
+    while (centeredLon < -180.0) centeredLon += 360.0;
     double rnx, rny;
-    projectRobinson(lat, lon, rnx, rny);
+    projectRobinson(lat, centeredLon, rnx, rny);
     float px = static_cast<float>(mapRect_.x + (rnx + 1.0) * 0.5 * mapRect_.w);
     float py = static_cast<float>(mapRect_.y + (1.0 - rny) * 0.5 * mapRect_.h);
+    if (config_.mapZoom > 1.0) {
+      float cx = mapRect_.x + mapRect_.w * 0.5f;
+      float cy = mapRect_.y + mapRect_.h * 0.5f;
+      px = (px - cx) * (float)config_.mapZoom + cx + (float)config_.mapPanX;
+      py = (py - cy) * (float)config_.mapZoom + cy + (float)config_.mapPanY;
+    }
+    return {px, py};
+  }
+  if (config_.projection == "azimuthal") {
+    double deLat = state_ ? state_->deLocation.lat : 0.0;
+    double deLon = state_ ? state_->deLocation.lon : 0.0;
+    double nx, ny;
+    projectAzimuthal(lat, lon, deLat, deLon, nx, ny);
+
+    float scale = std::min(mapRect_.w, mapRect_.h);
+    float px = mapRect_.x + (mapRect_.w * 0.5f) + (float)nx * (scale * 0.5f);
+    float py = mapRect_.y + (mapRect_.h * 0.5f) - (float)ny * (scale * 0.5f);
+    if (config_.mapZoom > 1.0) {
+      float cx = mapRect_.x + mapRect_.w * 0.5f;
+      float cy = mapRect_.y + mapRect_.h * 0.5f;
+      px = (px - cx) * (float)config_.mapZoom + cx + (float)config_.mapPanX;
+      py = (py - cy) * (float)config_.mapZoom + cy + (float)config_.mapPanY;
+    }
+    return {px, py};
+  }
+  if (config_.projection == "dual_azimuthal") {
+    double deLat = state_ ? state_->deLocation.lat : 0.0;
+    double deLon = state_ ? state_->deLocation.lon : 0.0;
+    int halfW = mapRect_.w / 2;
+    float R = std::min(halfW, mapRect_.h) * 0.5f;
+    // Left hemisphere: DE-centered
+    float cxL = mapRect_.x + halfW * 0.5f;
+    float cy = mapRect_.y + mapRect_.h * 0.5f;
+    double nx, ny;
+    projectAzimuthal(lat, lon, deLat, deLon, nx, ny);
+    float px = cxL + (float)nx * R;
+    float py = cy - (float)ny * R;
+
+    // TODO: if px > halfW, it should probably be in the other hemisphere?
+    // The existing logic doesn't seem to handle the split well for individual
+    // markers.
+    if (config_.mapZoom > 1.0) {
+      float cx = mapRect_.x + mapRect_.w * 0.5f;
+      px = (px - cx) * (float)config_.mapZoom + cx + (float)config_.mapPanX;
+      py = (py - cy) * (float)config_.mapZoom + cy + (float)config_.mapPanY;
+    }
     return {px, py};
   }
   if (config_.projection == "mercator") {
@@ -162,35 +401,102 @@ SDL_FPoint MapWidget::latLonToScreen(double lat, double lon) const {
     double maxMercY =
         std::log(std::tan(M_PI / 4.0 + (maxLat * M_PI / 180.0) / 2.0));
     double ny = 0.5 - 0.5 * (mercY / maxMercY);
-    double nx = (lon + 180.0) / 360.0;
+    double centeredLon = lon - config_.mapCenterLon;
+    while (centeredLon > 180.0) centeredLon -= 360.0;
+    while (centeredLon < -180.0) centeredLon += 360.0;
+    double nx = (centeredLon + 180.0) / 360.0;
     float px = static_cast<float>(mapRect_.x + nx * mapRect_.w);
     float py = static_cast<float>(mapRect_.y + ny * mapRect_.h);
+    if (config_.mapZoom > 1.0) {
+      float cx = mapRect_.x + mapRect_.w * 0.5f;
+      float cy = mapRect_.y + mapRect_.h * 0.5f;
+      px = (px - cx) * (float)config_.mapZoom + cx + (float)config_.mapPanX;
+      py = (py - cy) * (float)config_.mapZoom + cy + (float)config_.mapPanY;
+    }
     return {px, py};
   }
-  double nx = (lon + 180.0) / 360.0;
+  double centeredLon = lon - config_.mapCenterLon;
+  while (centeredLon > 180.0) centeredLon -= 360.0;
+  while (centeredLon < -180.0) centeredLon += 360.0;
+  double nx = (centeredLon + 180.0) / 360.0;
   double ny = (90.0 - lat) / 180.0;
   float px = static_cast<float>(mapRect_.x + nx * mapRect_.w);
   float py = static_cast<float>(mapRect_.y + ny * mapRect_.h);
+  if (config_.mapZoom > 1.0) {
+    float cx = mapRect_.x + mapRect_.w * 0.5f;
+    float cy = mapRect_.y + mapRect_.h * 0.5f;
+    px = (px - cx) * (float)config_.mapZoom + cx + (float)config_.mapPanX;
+    py = (py - cy) * (float)config_.mapZoom + cy + (float)config_.mapPanY;
+  }
   return {px, py};
 }
 
 bool MapWidget::screenToLatLon(int sx, int sy, double &lat, double &lon) const {
-  if (sx < mapRect_.x || sx > mapRect_.x + mapRect_.w || sy < mapRect_.y ||
-      sy > mapRect_.y + mapRect_.h)
+  float fx = (float)sx;
+  float fy = (float)sy;
+
+  if (config_.mapZoom > 1.0) {
+    float cx = mapRect_.x + mapRect_.w * 0.5f;
+    float cy = mapRect_.y + mapRect_.h * 0.5f;
+    fx = (fx - (float)config_.mapPanX - cx) / (float)config_.mapZoom + cx;
+    fy = (fy - (float)config_.mapPanY - cy) / (float)config_.mapZoom + cy;
+  }
+
+  if (fx < mapRect_.x || fx > mapRect_.x + mapRect_.w || fy < mapRect_.y ||
+      fy > mapRect_.y + mapRect_.h)
     return false;
 
   if (config_.projection == "robinson") {
     double rnx =
-        (static_cast<double>(sx - mapRect_.x) / mapRect_.w) * 2.0 - 1.0;
+        (static_cast<double>(fx - mapRect_.x) / mapRect_.w) * 2.0 - 1.0;
     double rny =
-        1.0 - (static_cast<double>(sy - mapRect_.y) / mapRect_.h) * 2.0;
-    inverseRobinson(rnx, rny, lat, lon);
+        1.0 - (static_cast<double>(fy - mapRect_.y) / mapRect_.h) * 2.0;
+    if (!inverseRobinson(rnx, rny, lat, lon))
+      return false;
+    lon += config_.mapCenterLon;
+    while (lon > 180.0)
+      lon -= 360.0;
+    while (lon < -180.0)
+      lon += 360.0;
     return true;
   }
+  if (config_.projection == "azimuthal") {
+    double nx = (static_cast<double>(fx - mapRect_.x) / mapRect_.w) * 2.0 - 1.0;
+    double ny = 1.0 - (static_cast<double>(fy - mapRect_.y) / mapRect_.h) * 2.0;
+    double deLat = state_ ? state_->deLocation.lat : 0.0;
+    double deLon = state_ ? state_->deLocation.lon : 0.0;
+    return inverseAzimuthal(nx, ny, deLat, deLon, lat, lon);
+  }
+  if (config_.projection == "dual_azimuthal") {
+    double deLat = state_ ? state_->deLocation.lat : 0.0;
+    double deLon = state_ ? state_->deLocation.lon : 0.0;
+    int halfW = mapRect_.w / 2;
+    float R = std::min(halfW, mapRect_.h) * 0.5f;
+    bool rightHalf = (fx >= mapRect_.x + halfW);
+    float cx, cy;
+    double centerLat, centerLon;
+    if (!rightHalf) {
+      cx = mapRect_.x + halfW * 0.5f;
+      cy = mapRect_.y + mapRect_.h * 0.5f;
+      centerLat = deLat;
+      centerLon = deLon;
+    } else {
+      cx = mapRect_.x + halfW + halfW * 0.5f;
+      cy = mapRect_.y + mapRect_.h * 0.5f;
+      // Antipodal center
+      centerLat = -deLat;
+      centerLon = deLon + (deLon >= 0.0 ? -180.0 : 180.0);
+    }
+    double nx = (fx - cx) / R;
+    double ny = (cy - fy) / R;
+    return inverseAzimuthal(nx, ny, centerLat, centerLon, lat, lon);
+  }
   if (config_.projection == "mercator") {
-    double nx = static_cast<double>(sx - mapRect_.x) / mapRect_.w;
-    double ny = static_cast<double>(sy - mapRect_.y) / mapRect_.h;
-    lon = nx * 360.0 - 180.0;
+    double nx = static_cast<double>(fx - mapRect_.x) / mapRect_.w;
+    double ny = static_cast<double>(fy - mapRect_.y) / mapRect_.h;
+    lon = nx * 360.0 - 180.0 + config_.mapCenterLon;
+    while (lon > 180.0) lon -= 360.0;
+    while (lon < -180.0) lon += 360.0;
     constexpr double maxLat = 85.05112878;
     double maxMercY =
         std::log(std::tan(M_PI / 4.0 + (maxLat * M_PI / 180.0) / 2.0));
@@ -199,9 +505,11 @@ bool MapWidget::screenToLatLon(int sx, int sy, double &lat, double &lon) const {
     return true;
   }
 
-  double nx = static_cast<double>(sx - mapRect_.x) / mapRect_.w;
-  double ny = static_cast<double>(sy - mapRect_.y) / mapRect_.h;
-  lon = nx * 360.0 - 180.0;
+  double nx = static_cast<double>(fx - mapRect_.x) / mapRect_.w;
+  double ny = static_cast<double>(fy - mapRect_.y) / mapRect_.h;
+  lon = nx * 360.0 - 180.0 + config_.mapCenterLon;
+  while (lon > 180.0) lon -= 360.0;
+  while (lon < -180.0) lon += 360.0;
   lat = 90.0 - ny * 180.0;
   return true;
 }
@@ -216,23 +524,70 @@ void MapWidget::update() {
     mapViewMenu_->update();
   }
 
-      uint32_t nowMs = SDL_GetTicks();
-  
-      // General 1-second updates
-      if (nowMs - lastPosUpdateMs_ > 1000) {
-        auto now = std::chrono::system_clock::now();
-        auto sun = Astronomy::sunPosition(now);
-        sunLat_ = sun.lat;
-        sunLon_ = sun.lon;
-        lastPosUpdateMs_ = nowMs;
-      }
+  // Throttle data store snapshots to avoid per-frame deep copies
+  if (dxcStore_) {
+    uint32_t ver = dxcStore_->getVersion();
+    if (ver != lastDxcVer_ || !currentDxcSnapshot_) {
+      currentDxcSnapshot_ = dxcStore_->snapshot();
+      lastDxcVer_ = ver;
+    }
+  }
+  if (spotStore_) {
+    uint32_t ver = spotStore_->getVersion();
+    if (ver != lastSpotVer_ || !currentSpotSnapshot_) {
+      currentSpotSnapshot_ = spotStore_->snapshot();
+      lastSpotVer_ = ver;
+    }
+  }
+
+  uint32_t nowMs = SDL_GetTicks();
+
+  // Handle deferred DE menu display for right-click timing
+  if (deMenuPending_ && nowMs - rightClickTimeMs_ > 300) {
+    showDEMenu(deMenuX_, deMenuY_);
+    deMenuPending_ = false;
+  }
+
+  // Auto-center on DE if enabled
+  if (config_.centerMapOnDe) {
+    if (std::abs(config_.mapCenterLon - state_->deLocation.lon) > 0.001) {
+      config_.mapCenterLon = state_->deLocation.lon;
+    }
+  } else if (std::abs(config_.mapCenterLon) > 0.001) {
+    config_.mapCenterLon = 0.0;
+  }
+
+  // Detect map shift and invalidate mesh/geometry
+  if (std::abs(config_.mapCenterLon - lastMapCenterLon_) > 0.001) {
+    mapVerts_.clear();
+    mapBaseIndices_.clear();
+    gridDirty_ = true;
+    borderDirty_ = true;
+    greatCircleDirty_ = true;
+    satTrackDirty_ = true;
+    lastMapCenterLon_ = config_.mapCenterLon;
+    LOG_D("MapWidget", "Map center shifted to {}, invalidating mesh.",
+          config_.mapCenterLon);
+  }
+
+  // General 1-second updates
+  if (nowMs - lastPosUpdateMs_ > 1000) {
+    auto now = std::chrono::system_clock::now();
+    auto sun = Astronomy::sunPosition(now);
+    sunLat_ = sun.lat;
+    sunLon_ = sun.lon;
+    lastPosUpdateMs_ = nowMs;
+  }
   // Satellite ground track update (every 5 seconds)
   if (predictor_ && predictor_->isReady() && config_.showSatTrack) {
     if (nowMs - lastSatTrackUpdateMs_ > 5000) {
       lastSatTrackUpdateMs_ = nowMs;
 
-      // Offload the expensive calculation to a worker thread.
-      WorkerService::getInstance().submitTask([this] {
+      WorkerService::getInstance().submitTask([this, alive = trackAlive_] {
+        // alive_ is set to false in ~MapWidget() before predictor_ is freed.
+        // If this task fires after destruction, exit before touching predictor_.
+        if (!alive->load(std::memory_order_acquire))
+          return;
         auto *track_ptr = new std::vector<GroundTrackPoint>();
         *track_ptr =
             predictor_->groundTrack(std::chrono::system_clock::to_time_t(
@@ -252,59 +607,137 @@ void MapWidget::update() {
     satTrackDirty_ = true;
   }
 
+  // Asteroid ground track update
+  if (asteroidProvider_ && state_) {
+    const std::string &sel = state_->selectedAsteroidName;
+    if (sel != lastSelectedAsteroidName_) {
+      lastSelectedAsteroidName_ = sel;
+      asteroidTrackDirty_ = true;
+      cachedAsteroidTrack_.clear();
+      asteroidTrackVerts_.clear();
+      asteroidTrackIndices_.clear();
+    }
+    if (!sel.empty() && asteroidTrackDirty_) {
+      OrbitalElements elem = asteroidProvider_->getOrbitalElements(sel);
+      if (elem.valid) {
+        // Find approach JD for the selected asteroid
+        double jd_approach = 0;
+        AsteroidData latest = asteroidProvider_->getLatest();
+        for (const auto &ast : latest.asteroids) {
+          if (ast.name == sel) {
+            jd_approach = ast.julianDate;
+            break;
+          }
+        }
+        if (jd_approach > 0) {
+          cachedAsteroidTrack_ = AsteroidPropagator::computeGroundTrack(
+              elem, jd_approach - 0.5, jd_approach + 0.5, 48);
+          asteroidTrackDirty_ = false;
+        }
+      }
+    }
+  } else if (!cachedAsteroidTrack_.empty()) {
+    cachedAsteroidTrack_.clear();
+    asteroidTrackDirty_ = true;
+    asteroidTrackVerts_.clear();
+    asteroidTrackIndices_.clear();
+  }
+
   // Great Circle update (on change)
   if (state_->dxActive) {
     if (state_->deLocation.lat != lastDE_.lat ||
         state_->deLocation.lon != lastDE_.lon ||
         state_->dxLocation.lat != lastDX_.lat ||
-        state_->dxLocation.lon != lastDX_.lon) {
-      int segments = useCompatibilityRenderPath_ ? 100 : 250;
+        state_->dxLocation.lon != lastDX_.lon ||
+        config_.mapZoom != lastZoom_) {
+      int baseSegments = 250;
+      int segments = static_cast<int>(baseSegments * (1.0 + 0.8 * (config_.mapZoom - 1.0)));
       cachedGreatCircle_ = Astronomy::calculateGreatCirclePath(
           state_->deLocation, state_->dxLocation, segments);
       lastDE_ = state_->deLocation;
       lastDX_ = state_->dxLocation;
+      lastZoom_ = config_.mapZoom;
       greatCircleDirty_ = true;
     }
-      } else if (!cachedGreatCircle_.empty()) {
-        cachedGreatCircle_.clear();
-        greatCircleDirty_ = true;
+  } else if (!cachedGreatCircle_.empty()) {
+    cachedGreatCircle_.clear();
+    greatCircleDirty_ = true;
+  }
+
+  // Propagation Rotation
+  if (config_.propRotation.size() > 1 && config_.rotationIntervalS > 0) {
+    uint32_t intervalMs = static_cast<uint32_t>(config_.rotationIntervalS * 1000);
+    if (nowMs - lastPropRotateMs_ >= intervalMs || lastPropRotateMs_ == 0) {
+      if (lastPropRotateMs_ != 0) {
+        propRotationIdx_ = (propRotationIdx_ + 1) % config_.propRotation.size();
       }
-  
-          // Propagation Overlay updates (every 15 mins or on change)
-          if (config_.propOverlay != PropOverlayType::None &&
-              config_.propOverlay != PropOverlayType::Muf) {
-            bool changed = (lastPropType_ != config_.propOverlay) ||
-                           (lastBand_ != config_.propBand) ||
-                           (lastMode_ != config_.propMode) ||
-                           (lastPower_ != config_.propPower);
-      
-            if (changed || (nowMs - lastPropUpdateMs_ > 900000)) {
-              updatePropagationOverlay();
-              lastPropUpdateMs_ = nowMs;
-              lastPropType_ = config_.propOverlay;
-              lastBand_ = config_.propBand;
-              lastMode_ = config_.propMode;
-              lastPower_ = config_.propPower;
-            }
-          }
-      
-          // WX pressure overlay (check every 10 minutes)
-          if (config_.weatherOverlay == WeatherOverlayType::WxMb) {
-            uint64_t nowMs64 = static_cast<uint64_t>(SDL_GetTicks());
-            if (nowMs64 - wxLastCheckMs_ > 600000ULL || wxLastCheckMs_ == 0) {
-              wxLastCheckMs_ = nowMs64;
-              wxmb_->update();
-            }
-          }
+      config_.propOverlay = config_.propRotation[propRotationIdx_];
+      lastPropRotateMs_ = nowMs;
+    }
+  } else if (!config_.propRotation.empty()) {
+    // If rotation set is defined but has 1 item, ensure it's synced
+    if (config_.propOverlay != config_.propRotation[0]) {
+      config_.propOverlay = config_.propRotation[0];
+      propRotationIdx_ = 0;
+    }
+  }
 
-          // Monthly map texture update
-          auto now_for_month = std::chrono::system_clock::now();
-          std::time_t t = std::chrono::system_clock::to_time_t(now_for_month);
-          std::tm *tm = std::localtime(&t);
-  int month = tm->tm_mon + 1; // 1-12
+  // Propagation Overlay updates (every 15 mins or on change)
+  if (config_.propOverlay != PropOverlayType::None) {
+    bool changed = (lastPropType_ != config_.propOverlay) ||
+                   (lastBand_ != config_.propBand) ||
+                   (lastMode_ != config_.propMode) ||
+                   (lastPower_ != config_.propPower) ||
+                   (lastToa_ != config_.propToa) ||
+                   (lastPath_ != config_.propPath) ||
+                   (lastAntGain_ != config_.propAntGain);
 
-  if (month != currentMonth_) {
+    // DRAP reads a live data store: poll every 60s (2s until first data
+    // arrives)
+    uint32_t propInterval = 900000u;
+    if (config_.propOverlay == PropOverlayType::Drap) {
+      const bool hasDrapData = drapStore_ && drapStore_->get().valid;
+      propInterval = hasDrapData ? 60000u : 2000u;
+    }
+    if (changed || (nowMs - lastPropUpdateMs_ > propInterval)) {
+      updatePropagationOverlay();
+      lastPropUpdateMs_ = nowMs;
+      lastPropType_ = config_.propOverlay;
+      lastBand_ = config_.propBand;
+      lastMode_ = config_.propMode;
+      lastPower_ = config_.propPower;
+      lastToa_ = config_.propToa;
+      lastPath_ = config_.propPath;
+      lastAntGain_ = config_.propAntGain;
+    }
+  }
+
+  // WX pressure overlay (check every 10 minutes)
+  if (config_.weatherOverlay == WeatherOverlayType::WxMb) {
+    if (nowMs - (uint32_t)wxLastCheckMs_ > 600000 || wxLastCheckMs_ == 0) {
+      wxLastCheckMs_ = (uint64_t)nowMs;
+      wxmb_->update();
+    }
+  }
+
+  // GFS TCDC cloud overlay (check every 10 minutes — GFS cycles every 6h)
+  if (config_.weatherOverlay == WeatherOverlayType::CloudsGrib && gribCloud_) {
+    if (gribCloudLastCheckMs_ == 0 ||
+        nowMs - (uint32_t)gribCloudLastCheckMs_ > 600000) {
+      gribCloudLastCheckMs_ = (uint64_t)nowMs;
+      gribCloud_->update();
+    }
+  }
+
+  // Monthly map texture update
+  auto now_for_month = std::chrono::system_clock::now();
+  std::time_t t = std::chrono::system_clock::to_time_t(now_for_month);
+  std::tm *tm = std::localtime(&t);
+  int month = tm->tm_mon + 1;  // 1-12
+
+  if (month != currentMonth_ || config_.mapStyle != lastStyle_) {
     currentMonth_ = month;
+    lastStyle_ = config_.mapStyle;
 
     char url[256];
     const std::string &style = config_.mapStyle;
@@ -323,10 +756,11 @@ void MapWidget::update() {
           "world.topo.2004%02d.3x5400x2700.jpg",
           kMonthNames[month - 1], month);
     } else {
-      if (style != "nasa") {
+      if (!style.empty() && style != "nasa") {
         LOG_W("MapWidget", "Unknown map style '{}', falling back to 'nasa'",
               style);
       }
+      // Note: BMNG-Base is the standard "Blue Marble" look.
       std::snprintf(
           url, sizeof(url),
           "https://assets.science.nasa.gov/content/dam/science/esd/eo/images/"
@@ -337,533 +771,60 @@ void MapWidget::update() {
     LOG_I("MapWidget", "Starting async fetch for {}", url);
     netMgr_.fetchAsync(
         url,
-        [this, url_str = std::string(url)](std::string data) {
+        [url_str = std::string(url)](std::string data) {
           if (!data.empty()) {
             LOG_I("MapWidget", "Received {} bytes for {}", data.size(),
                   url_str);
-            std::lock_guard<std::mutex> lock(mapDataMutex_);
-            pendingMapData_ = std::move(data);
+            SDL_Event ev;
+            SDL_zero(ev);
+            ev.type = HamClock::AE_BASE_EVENT + HamClock::AE_MAP_IMAGE_READY;
+            ev.user.code = 0;  // Day map
+            ev.user.data1 = new std::string(std::move(data));
+            SDL_PushEvent(&ev);
           } else {
             LOG_E("MapWidget", "Fetch failed or empty for {}", url_str);
           }
         },
-        86400 * 30); // Cache for a month
+        86400 * 30);  // Cache for a month
 
-    const char *nightUrl = "https://eoimages.gsfc.nasa.gov/images/imagerecords/"
-                           "79000/79765/dnb_land_ocean_ice.2012.3600x1800.jpg";
+    const char *nightUrl =
+        "https://eoimages.gsfc.nasa.gov/images/imagerecords/"
+        "79000/79765/dnb_land_ocean_ice.2012.3600x1800.jpg";
     LOG_I("MapWidget", "Starting async fetch for Night Lights");
     netMgr_.fetchAsync(
         nightUrl,
-        [this, nightUrlStr = std::string(nightUrl)](std::string data) {
+        [nightUrlStr = std::string(nightUrl)](std::string data) {
           if (!data.empty()) {
             LOG_I("MapWidget", "Received {} bytes for Night Lights",
                   data.size());
-            std::lock_guard<std::mutex> lock(mapDataMutex_);
-            pendingNightMapData_ = std::move(data);
+            SDL_Event ev;
+            SDL_zero(ev);
+            ev.type = HamClock::AE_BASE_EVENT + HamClock::AE_MAP_IMAGE_READY;
+            ev.user.code = 1;  // Night map
+            ev.user.data1 = new std::string(std::move(data));
+            SDL_PushEvent(&ev);
           } else {
             LOG_E("MapWidget", "Night Lights fetch failed for {}", nightUrlStr);
           }
         },
-        86400 * 365); // Cache for a year
+        86400 * 365);  // Cache for a year
   }
 
-      if (config_.propOverlay != PropOverlayType::None) {
-        if (iono_ && iono_->hasData()) {
-          uint32_t lastUp = iono_->getLastUpdateMs();
-          if (lastUp != lastMufUpdateMs_) {
-            updatePropagationOverlay();
-            lastMufUpdateMs_ = lastUp;
-          }
-        }
-      }}
-bool MapWidget::onMouseUp(int mx, int my, Uint16 mod) {
-  // Pass through to menu if visible
-  if (mapViewMenu_->isVisible()) {
-    return mapViewMenu_->onMouseUp(mx, my, mod);
-  }
-
-  // Check RSS toggle button (lower-left corner)
-  if (mx >= rssRect_.x && mx < rssRect_.x + rssRect_.w && my >= rssRect_.y &&
-      my < rssRect_.y + rssRect_.h) {
-    config_.rssEnabled = !config_.rssEnabled;
-    if (onConfigChanged_)
-      onConfigChanged_();
-    return true;
-  }
-
-  // Check map view menu button
-  if (mx >= projRect_.x && mx < projRect_.x + projRect_.w &&
-      my >= projRect_.y && my < projRect_.y + projRect_.h) {
-    mapViewMenu_->show(config_, [this]() {
-      LOG_D("MapWidget",
-            "Map view settings changed: projection={}, style={}, "
-            "grid={} ({})",
-            config_.projection, config_.mapStyle,
-            config_.showGrid ? "ON" : "OFF", config_.gridType);
-      if (onConfigChanged_)
-        onConfigChanged_();
-      // Force map and geometry reload
-      mapLoaded_ = false;
-      currentMonth_ = 0; // Trigger month update
-      greatCircleDirty_ = true;
-      satTrackDirty_ = true;
-      gridDirty_ = true;
-      mapVerts_.clear();
-    });
-    return true;
-  }
-
-  double lat, lon;
-  if (!screenToLatLon(mx, my, lat, lon))
-    return false;
-
-  if (mod & KMOD_SHIFT) {
-    // Shift-click: set DE (current location)
-    state_->deLocation = {lat, lon};
-    state_->deGrid = Astronomy::latLonToGrid(lat, lon);
-  } else {
-    // Normal click: set DX (target)
-    state_->dxLocation = {lat, lon};
-    state_->dxGrid = Astronomy::latLonToGrid(lat, lon);
-    state_->dxActive = true;
-  }
-
-  return true;
-}
-
-bool MapWidget::onMouseWheel(int scrollY) {
-  if (mapViewMenu_->isVisible()) {
-    return mapViewMenu_->onMouseWheel(scrollY);
-  }
-  return false;
-}
-
-void MapWidget::onMouseMove(int mx, int my) {
-  double lat, lon;
-  if (!screenToLatLon(mx, my, lat, lon)) {
-    tooltip_.visible = false;
-    return;
-  }
-
-  // Helper: distance in screen pixels between cursor and a lat/lon point
-  auto screenDist = [&](double plat, double plon) -> float {
-    SDL_FPoint pt = latLonToScreen(plat, plon);
-    float dx = pt.x - mx;
-    float dy = pt.y - my;
-    return std::sqrt(dx * dx + dy * dy);
-  };
-
-  constexpr float kHitRadius = 10.0f;
-  std::string tip;
-
-  // 1. Check DE marker
-  if (screenDist(state_->deLocation.lat, state_->deLocation.lon) < kHitRadius) {
-    tip = "DE: " + (state_->deCallsign.empty() ? "Home" : state_->deCallsign);
-    tip += " [" + state_->deGrid + "]";
-  }
-
-  // 2. Check DX marker
-  if (tip.empty() && state_->dxActive &&
-      screenDist(state_->dxLocation.lat, state_->dxLocation.lon) < kHitRadius) {
-    tip = "DX [" + state_->dxGrid + "]";
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), " %.1f°N %.1f°%c",
-                  std::fabs(state_->dxLocation.lat),
-                  std::fabs(state_->dxLocation.lon),
-                  state_->dxLocation.lon >= 0 ? 'E' : 'W');
-    tip += buf;
-  }
-
-  // 3. Check sun marker
-  if (tip.empty() && screenDist(sunLat_, sunLon_) < kHitRadius) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "Sun: %.1f°N %.1f°%c", std::fabs(sunLat_),
-                  std::fabs(sunLon_), sunLon_ >= 0 ? 'E' : 'W');
-    tip = buf;
-  }
-
-  // 4. Check satellite
-  if (tip.empty() && predictor_ && predictor_->isReady()) {
-    SubSatPoint ssp = predictor_->subSatPoint();
-    if (screenDist(ssp.lat, ssp.lon) < kHitRadius + 4) {
-      tip = predictor_->satName();
-      char buf[64];
-      std::snprintf(buf, sizeof(buf), " Alt:%.0fkm", ssp.altitude);
-      tip += buf;
-    }
-  }
-
-  // 5. Check DX Cluster spots
-  if (tip.empty() && dxcStore_) {
-    auto data = dxcStore_->snapshot();
-    if (!data->spots.empty()) {
-      for (const auto &spot : data->spots) {
-        if (spot.txLat == 0.0 && spot.txLon == 0.0)
-          continue;
-        if (screenDist(spot.txLat, spot.txLon) < kHitRadius) {
-          tip = spot.txCall;
-          char buf[64];
-          std::snprintf(buf, sizeof(buf), " %.1f kHz", spot.freqKhz);
-          tip += buf;
-          int bi = freqToBandIndex(spot.freqKhz);
-          if (bi >= 0)
-            tip += std::string(" (") + kBands[bi].name + ")";
-          if (!spot.mode.empty())
-            tip += " " + spot.mode;
-          break;
-        }
+  if (config_.propOverlay != PropOverlayType::None) {
+    if (iono_ && iono_->hasData()) {
+      uint32_t lastUp = iono_->getLastUpdateMs();
+      if (lastUp != lastMufUpdateMs_) {
+        updatePropagationOverlay();
+        lastMufUpdateMs_ = lastUp;
       }
     }
   }
-
-  // 6. Fallback: show lat/lon under cursor
-  if (tip.empty()) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.2f°%c %.2f°%c  %s", std::fabs(lat),
-                  lat >= 0 ? 'N' : 'S', std::fabs(lon), lon >= 0 ? 'E' : 'W',
-                  Astronomy::latLonToGrid(lat, lon).c_str());
-    tip = buf;
-  }
-
-  tooltip_.text = tip;
-  tooltip_.x = mx;
-  tooltip_.y = my;
-  tooltip_.visible = true;
-  tooltip_.timestamp = SDL_GetTicks();
-}
-
-void MapWidget::renderMarker(SDL_Renderer *renderer, double lat, double lon,
-                             Uint8 r, Uint8 g, Uint8 b, MarkerShape shape,
-                             bool outline) {
-  SDL_FPoint pt = latLonToScreen(lat, lon);
-  float radius = 3.0f;
-
-  if (shape == MarkerShape::Circle && r == 255 && g == 255 && b == 0) {
-    radius = std::max(4.0f, std::min(mapRect_.w, mapRect_.h) / 60.0f);
-  } else if (shape == MarkerShape::Circle) {
-    radius = std::max(3.0f, std::min(mapRect_.w, mapRect_.h) / 80.0f);
-  } else {
-    radius = 2.0f;
-  }
-
-  SDL_Texture *tex = texMgr_.get(
-      shape == MarkerShape::Circle ? "marker_circle" : "marker_square");
-  if (tex) {
-    if (outline) {
-      // Draw a slightly larger black version as outline
-      float oRad = radius + 1.0f;
-      SDL_FRect oDst = {pt.x - oRad, pt.y - oRad, oRad * 2, oRad * 2};
-      SDL_SetTextureColorMod(tex, 0, 0, 0);
-      SDL_SetTextureAlphaMod(tex, 255);
-      SDL_RenderCopyF(renderer, tex, nullptr, &oDst);
-    }
-
-    SDL_FRect dst = {pt.x - radius, pt.y - radius, radius * 2, radius * 2};
-    SDL_SetTextureColorMod(tex, r, g, b);
-    SDL_SetTextureAlphaMod(tex, 255);
-    SDL_RenderCopyF(renderer, tex, nullptr, &dst);
-  }
-}
-
-void MapWidget::renderGreatCircle(SDL_Renderer *renderer) {
-  if (cachedGreatCircle_.empty())
-    return;
-
-  SDL_Texture *lineTex = texMgr_.get(LINE_AA_KEY);
-  if (!lineTex)
-    return;
-
-  if (greatCircleDirty_) {
-    greatCircleVerts_.clear();
-    greatCircleIndices_.clear();
-
-    const auto &path = cachedGreatCircle_;
-    float thickness = 1.2f;
-    float r = thickness / 2.0f;
-    SDL_Color color = {255, 255, 0, 255}; // Yellow
-
-    std::vector<SDL_FPoint> segment;
-    auto add_segment_geom = [&](const std::vector<SDL_FPoint> &seg) {
-      for (size_t i = 1; i < seg.size(); i++) {
-        SDL_FPoint p1 = seg[i - 1];
-        SDL_FPoint p2 = seg[i];
-        float dx = p2.x - p1.x;
-        float dy = p2.y - p1.y;
-        float len = std::sqrt(dx * dx + dy * dy);
-        if (len < 0.1f)
-          continue;
-
-        float nx = -dy / len * r;
-        float ny = dx / len * r;
-
-        int base = static_cast<int>(greatCircleVerts_.size());
-        greatCircleVerts_.push_back({{p1.x + nx, p1.y + ny}, color, {0, 0}});
-        greatCircleVerts_.push_back({{p1.x - nx, p1.y - ny}, color, {0, 1}});
-        greatCircleVerts_.push_back({{p2.x + nx, p2.y + ny}, color, {1, 0}});
-        greatCircleVerts_.push_back({{p2.x - nx, p2.y - ny}, color, {1, 1}});
-
-        greatCircleIndices_.push_back(base + 0);
-        greatCircleIndices_.push_back(base + 1);
-        greatCircleIndices_.push_back(base + 2);
-        greatCircleIndices_.push_back(base + 1);
-        greatCircleIndices_.push_back(base + 2);
-        greatCircleIndices_.push_back(base + 3);
-      }
-    };
-
-    for (size_t i = 0; i < path.size(); ++i) {
-      if (i > 0) {
-        double lon0 = path[i - 1].lon;
-        double lon1 = path[i].lon;
-        if (std::fabs(lon0 - lon1) > 180.0) {
-          double lon1_adj = (lon1 < 0) ? lon1 + 360.0 : lon1 - 360.0;
-          double borderLon = (lon1 < 0) ? 180.0 : -180.0;
-          double f = (borderLon - lon0) / (lon1_adj - lon0);
-          double borderLat =
-              path[i - 1].lat + f * (path[i].lat - path[i - 1].lat);
-
-          segment.push_back(latLonToScreen(borderLat, borderLon));
-          add_segment_geom(segment);
-          segment.clear();
-          segment.push_back(latLonToScreen(borderLat, -borderLon));
-        }
-      }
-      segment.push_back(latLonToScreen(path[i].lat, path[i].lon));
-    }
-    if (segment.size() >= 2) {
-      add_segment_geom(segment);
-    }
-    greatCircleDirty_ = false;
-  }
-
-  if (!greatCircleVerts_.empty()) {
-    SDL_RenderGeometry(renderer, lineTex, greatCircleVerts_.data(),
-                       (int)greatCircleVerts_.size(),
-                       greatCircleIndices_.data(),
-                       (int)greatCircleIndices_.size());
-  }
-}
-
-void MapWidget::renderNightOverlay(SDL_Renderer *renderer) {
-  const float sLatRad = sunLat_ * M_PI / 180.0;
-  const float sLonRad = sunLon_ * M_PI / 180.0;
-  const float sinSLat = std::sin(sLatRad);
-  const float cosSLat = std::cos(sLatRad);
-
-  // Low-memory mode: reduce mesh density on KMSDRM to minimize GPU allocations
-  const int gridW = useCompatibilityRenderPath_ ? 48 : 96;
-  const int gridH = useCompatibilityRenderPath_ ? 24 : 48;
-
-  // Constants matching original HamClock: 12 deg grayline, 0.75 power curve
-  constexpr float GRAYLINE_COS = -0.21f; // ~cos(90+12)
-  constexpr float GRAYLINE_POW = 0.8f;   // Slightly steeper for deeper night
-
-  SDL_Rect clip = mapRect_;
-  SDL_RenderSetClipRect(renderer, &clip);
-
-  // Ensure robust geometry helper textures exist
-  texMgr_.generateWhiteTexture(renderer);
-  texMgr_.generateBlackTexture(renderer);
-
-#if SDL_VERSION_ATLEAST(2, 0, 18)
-  // -------------------------------------------------------------------------
-  // High-Fidelity Path (SDL. 2.0.18+)
-  // -------------------------------------------------------------------------
-
-  // Force blend mode for geometry shading
-  SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-
-  // Reuse buffers and only recompute if the sun has moved or size changed
-  bool needsUpdate =
-      (std::abs(lastUpdateSunLat_ - sunLat_) > 0.001 ||
-       std::abs(lastUpdateSunLon_ - sunLon_) > 0.001 || shadowVerts_.empty());
-
-  if (shadowVerts_.size() != (size_t)((gridW + 1) * (gridH + 1))) {
-    shadowVerts_.resize((gridW + 1) * (gridH + 1));
-    lightVerts_.resize((gridW + 1) * (gridH + 1));
-    needsUpdate = true;
-  }
-
-  if (needsUpdate) {
-    for (int j = 0; j <= gridH; ++j) {
-      float sy = mapRect_.y + (float)j * mapRect_.h / gridH;
-      for (int i = 0; i <= gridW; ++i) {
-        float sx = mapRect_.x + (float)i * mapRect_.w / gridW;
-        int idx = j * (gridW + 1) + i;
-
-        double lat, lon;
-        if (screenToLatLon((int)sx, (int)sy, lat, lon)) {
-          double latRad = lat * M_PI / 180.0;
-          double dLonRad = (lon * M_PI / 180.0) - sLonRad;
-          double cosZ = sinSLat * std::sin(latRad) +
-                        cosSLat * std::cos(latRad) * std::cos(dLonRad);
-          float fd =
-              (cosZ > 0)
-                  ? 1.0f
-                  : (cosZ > GRAYLINE_COS
-                         ? 1.0f - std::pow(cosZ / GRAYLINE_COS, GRAYLINE_POW)
-                         : 0.0f);
-          float nf = 1.0f - fd;
-
-          // Projection-aware texture coordinates for night lights
-          float u = static_cast<float>((lon + 180.0) / 360.0);
-          float v = static_cast<float>((90.0 - lat) / 180.0);
-          shadowVerts_[idx] = {
-              {sx, sy}, {255, 255, 255, (Uint8)(nf * 255)}, {0, 0}};
-          lightVerts_[idx] = {
-              {sx, sy}, {255, 255, 255, (Uint8)(nf * 255)}, {u, v}};
-        } else {
-          shadowVerts_[idx] = {{sx, sy}, {0, 0, 0, 0}, {0, 0}};
-          lightVerts_[idx] = {{sx, sy}, {0, 0, 0, 0}, {0, 0}};
-        }
-      }
-    }
-    lastUpdateSunLat_ = sunLat_;
-    lastUpdateSunLon_ = sunLon_;
-  }
-
-  if (nightIndices_.size() != (size_t)(gridW * gridH * 6)) {
-    nightIndices_.clear();
-    nightIndices_.reserve(gridW * gridH * 6);
-    for (int j = 0; j < gridH; ++j) {
-      for (int i = 0; i < gridW; ++i) {
-        int p0 = j * (gridW + 1) + i;
-        int p1 = p0 + 1;
-        int p2 = (j + 1) * (gridW + 1) + i;
-        int p3 = p2 + 1;
-        nightIndices_.push_back(p0);
-        nightIndices_.push_back(p1);
-        nightIndices_.push_back(p2);
-        nightIndices_.push_back(p2);
-        nightIndices_.push_back(p1);
-        nightIndices_.push_back(p3);
-      }
-    }
-  }
-
-  // Draw shaded overlay using a BLACK texture and WHITE vertex colors
-  SDL_Texture *blackTex = texMgr_.get("black");
-  if (blackTex) {
-    SDL_RenderGeometry(renderer, blackTex, shadowVerts_.data(),
-                       (int)shadowVerts_.size(), nightIndices_.data(),
-                       (int)nightIndices_.size());
-  } else {
-    LOG_W("MapWidget", "Black texture not available for night overlay");
-  }
-
-  if (config_.mapNightLights) {
-    SDL_Texture *nightTex = texMgr_.get(NIGHT_MAP_KEY);
-    if (nightTex) {
-      SDL_SetTextureColorMod(nightTex, 255, 255, 255);
-      SDL_SetTextureBlendMode(nightTex, SDL_BLENDMODE_BLEND);
-      SDL_RenderGeometry(renderer, nightTex, lightVerts_.data(),
-                         (int)lightVerts_.size(), nightIndices_.data(),
-                         (int)nightIndices_.size());
-    }
-  }
-#else
-  // -------------------------------------------------------------------------
-  // Compatibility Path (SDL < 2.0.18)
-  // -------------------------------------------------------------------------
-  SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-
-  // 1. Draw shading
-  for (int j = 0; j < gridH; ++j) {
-    int y1 = mapRect_.y + j * mapRect_.h / gridH;
-    int y2 = mapRect_.y + (j + 1) * mapRect_.h / gridH;
-    for (int i = 0; i < gridW; ++i) {
-      int x1 = mapRect_.x + i * mapRect_.w / gridW;
-      int x2 = mapRect_.x + (i + 1) * mapRect_.w / gridW;
-      double lat, lon;
-      if (screenToLatLon(x1 + (x2 - x1) / 2, y1 + (y2 - y1) / 2, lat, lon)) {
-
-        double latRad = lat * M_PI / 180.0;
-        double dLonRad = (lon * M_PI / 180.0) - sLonRad;
-        double cosZ = sinSLat * std::sin(latRad) +
-                      cosSLat * std::cos(latRad) * std::cos(dLonRad);
-        float fd =
-            (cosZ > 0)
-                ? 1.0f
-                : (cosZ > GRAYLINE_COS
-                       ? 1.0f - std::pow(cosZ / GRAYLINE_COS, GRAYLINE_POW)
-                       : 0.0f);
-        float darkness = 1.0f - fd;
-        if (darkness > 0) {
-          SDL_SetRenderDrawColor(renderer, 0, 0, 0, (Uint8)(darkness * 255));
-          SDL_Rect r = {x1, y1, x2 - x1, y2 - y1};
-          SDL_RenderFillRect(renderer, &r);
-        }
-      }
-    }
-  }
-
-  // 2. Draw night lights
-  if (config_.mapNightLights) {
-    SDL_Texture *nightTex = texMgr_.get(NIGHT_MAP_KEY);
-    if (nightTex) {
-      SDL_SetTextureColorMod(nightTex, 255, 255, 255);
-      SDL_SetTextureBlendMode(nightTex, SDL_BLENDMODE_BLEND);
-
-      int tW, tH;
-      SDL_QueryTexture(nightTex, nullptr, nullptr, &tW, &tH);
-      float srcStepX = (float)tW / gridW;
-      float srcStepY = (float)tH / gridH;
-
-      for (int j = 0; j < gridH; ++j) {
-        int y1 = mapRect_.y + j * mapRect_.h / gridH;
-        int y2 = mapRect_.y + (j + 1) * mapRect_.h / gridH;
-        for (int i = 0; i < gridW; ++i) {
-          int x1 = mapRect_.x + i * mapRect_.w / gridW;
-          int x2 = mapRect_.x + (i + 1) * mapRect_.w / gridW;
-
-          // Darkness factor at center of cell
-          float fd = 1.0f;
-          double lat, lon;
-          if (screenToLatLon(x1 + (x2 - x1) / 2, y1 + (y2 - y1) / 2, lat,
-                             lon)) {
-
-            double latRad = lat * M_PI / 180.0;
-            double dLonRad = (lon * M_PI / 180.0) - sLonRad;
-            double cosZ = sinSLat * std::sin(latRad) +
-                          cosSLat * std::cos(latRad) * std::cos(dLonRad);
-            fd = (cosZ > 0)
-                     ? 1.0f
-                     : (cosZ > GRAYLINE_COS
-                            ? 1.0f - std::pow(cosZ / GRAYLINE_COS, GRAYLINE_POW)
-                            : 0.0f);
-          }
-
-          float darkness = 1.0f - fd;
-          if (darkness > 0.05f) {
-            // Re-calculate projection-aware u,v for legacy path
-            float u = static_cast<float>((lon + 180.0) / 360.0);
-            float v = static_cast<float>((90.0 - lat) / 180.0);
-
-            SDL_SetTextureAlphaMod(nightTex, (Uint8)(darkness * 255));
-            SDL_Rect src = {(int)(u * tW), (int)(v * tH), (int)(srcStepX),
-                            (int)(srcStepY)};
-
-            SDL_Rect dst = {x1, y1, x2 - x1, y2 - y1};
-
-            SDL_RenderCopy(renderer, nightTex, &src, &dst);
-          }
-        }
-      }
-    } else {
-      static uint32_t lastLog = 0;
-      if (SDL_GetTicks() - lastLog > 10000) {
-        LOG_W("MapWidget", "Night Lights texture not yet loaded");
-        lastLog = SDL_GetTicks();
-      }
-    }
-  }
-#endif
-  SDL_RenderSetClipRect(renderer, nullptr);
 }
 
 void MapWidget::render(SDL_Renderer *renderer) {
-
-  SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+  cachedRenderer_ = renderer;
+  ThemeColors themes = getThemeColors(theme_);
+  SDL_SetRenderDrawColor(renderer, themes.bg.r, themes.bg.g, themes.bg.b, 255);
   SDL_Rect bg = {x_, y_, width_, height_};
   SDL_RenderFillRect(renderer, &bg);
 
@@ -894,15 +855,15 @@ void MapWidget::render(SDL_Renderer *renderer) {
       // Clear pending data even on failure to prevent retry loops
       pendingNightMapData_.clear();
     }
-          if (!pendingMufData_.empty()) {
-            SDL_Texture *tex =
-                texMgr_.loadFromMemory(renderer, "muf_rt_overlay", pendingMufData_);
-            if (!tex) {
-              LOG_E("MapWidget", "Failed to create MUF texture: {}", SDL_GetError());
-            }
-            pendingMufData_.clear();
-          }
-        }
+    if (!pendingMufData_.empty()) {
+      SDL_Texture *tex =
+          texMgr_.loadFromMemory(renderer, "muf_rt_overlay", pendingMufData_);
+      if (!tex) {
+        LOG_E("MapWidget", "Failed to create MUF texture: {}", SDL_GetError());
+      }
+      pendingMufData_.clear();
+    }
+  }
   if (!mapLoaded_) {
     SDL_Texture *tex = texMgr_.get(MAP_KEY);
     if (!tex) {
@@ -925,742 +886,389 @@ void MapWidget::render(SDL_Renderer *renderer) {
 
   SDL_Texture *mapTex = texMgr_.get(MAP_KEY);
   if (mapTex) {
-    if (config_.projection != "equirectangular") {
-      // Draw using mesh to support Robinson or Mercator warping
+    bool projChanged = (lastProjection_ != config_.projection);
+    if (projChanged) {
+      lastProjection_ = config_.projection;
+      borderDirty_ = true;
+      gridDirty_ = true;
+      greatCircleDirty_ = true;
+      satTrackDirty_ = true;
+      asteroidTrackDirty_ = true;
+      // Invalidate overlay meshes for the new projection
+      shadowVerts_.clear();
+      lightVerts_.clear();
+      nightIndices_.clear();
+      nightLightIndices_.clear();
+      auroraVerts_.clear();
+      propVerts_.clear();
+      // Clear WX GPU buffers — will be re-projected on next getSegments() call.
+      wxVerts_.clear();
+      wxIndices_.clear();
+      if (wxmb_)
+        wxmb_->invalidate();
+    }
+
+    if (config_.projection != "equirectangular" ||
+        std::abs(config_.mapCenterLon) > 0.001) {
+      // Draw using mesh to support Robinson, Mercator, or Azimuthal warping
       // Low-memory mode: reduce mesh density on KMSDRM
-      const int gridW = useCompatibilityRenderPath_ ? 48 : 96;
-      const int gridH = useCompatibilityRenderPath_ ? 24 : 48;
-      bool needsMeshUpdate = mapVerts_.empty() ||
-                             (mapVerts_.size() != (gridW + 1) * (gridH + 1)) ||
-                             (lastProjection_ != config_.projection);
+      const bool isAz = (config_.projection == "azimuthal" ||
+                         config_.projection == "dual_azimuthal");
+      const int gridW =
+          useCompatibilityRenderPath_ ? (isAz ? 96 : 48) : (isAz ? 192 : 96);
+      const int gridH =
+          useCompatibilityRenderPath_ ? (isAz ? 48 : 24) : (isAz ? 96 : 48);
+      bool needsMeshUpdate =
+          mapVerts_.empty() ||
+          (mapVerts_.size() != (size_t)(gridW + 1) * (gridH + 1)) ||
+          projChanged;
 
       if (needsMeshUpdate) {
-        lastProjection_ = config_.projection;
         mapVerts_.resize((gridW + 1) * (gridH + 1));
-        for (int j = 0; j <= gridH; ++j) {
-          float v = (float)j / gridH;
-          double lat = 90.0 - v * 180.0;
-          for (int i = 0; i <= gridW; ++i) {
-            float u = (float)i / gridW;
-            double lon = u * 360.0 - 180.0;
-            SDL_FPoint screen = latLonToScreen(lat, lon);
-            mapVerts_[j * (gridW + 1) + i] = {
-                screen, {255, 255, 255, 255}, {u, v}};
+        if (config_.projection == "azimuthal") {
+          // Screen-space grid for Azimuthal to avoid antipode singularities
+          double deLat = state_ ? state_->deLocation.lat : 0.0;
+          double deLon = state_ ? state_->deLocation.lon : 0.0;
+          float cx = mapRect_.x + mapRect_.w * 0.5f;
+          float cy = mapRect_.y + mapRect_.h * 0.5f;
+          float R = std::min(mapRect_.w, mapRect_.h) * 0.5f;
+
+          for (int j = 0; j <= gridH; ++j) {
+            float sy = mapRect_.y + (float)j * mapRect_.h / gridH;
+            for (int i = 0; i <= gridW; ++i) {
+              float sx = mapRect_.x + (float)i * mapRect_.w / gridW;
+              int idx = j * (gridW + 1) + i;
+              double nx = (sx - cx) / R;
+              double ny = (cy - sy) / R;
+
+              if (config_.mapZoom > 1.0) {
+                nx = (nx * R - (float)config_.mapPanX) / (float)config_.mapZoom / R;
+                ny = (ny * R + (float)config_.mapPanY) / (float)config_.mapZoom / R;
+              }
+
+              double lat, lon;
+              if (inverseAzimuthal(nx, ny, deLat, deLon, lat, lon)) {
+                float u = static_cast<float>((lon + 180.0) / 360.0);
+                float v = static_cast<float>((90.0 - lat) / 180.0);
+                mapVerts_[idx] = {{sx, sy}, {255, 255, 255, 255}, {u, v}};
+              } else {
+                mapVerts_[idx] = {{sx, sy}, {0, 0, 0, 0}, {0, 0}};
+              }
+            }
+          }
+        } else if (config_.projection == "dual_azimuthal") {
+          // Screen-space grid for dual azimuthal (two hemispheres)
+          double deLat = state_ ? state_->deLocation.lat : 0.0;
+          double deLon = state_ ? state_->deLocation.lon : 0.0;
+          double antiLat = -deLat;
+          double antiLon = deLon + (deLon >= 0.0 ? -180.0 : 180.0);
+          int halfW = mapRect_.w / 2;
+          float R = std::min(halfW, mapRect_.h) * 0.5f;
+          float cxL = mapRect_.x + halfW * 0.5f;
+          float cxR = mapRect_.x + halfW + halfW * 0.5f;
+          float cy = mapRect_.y + mapRect_.h * 0.5f;
+
+          for (int j = 0; j <= gridH; ++j) {
+            float sy = mapRect_.y + (float)j * mapRect_.h / gridH;
+            for (int i = 0; i <= gridW; ++i) {
+              float sx = mapRect_.x + (float)i * mapRect_.w / gridW;
+              int idx = j * (gridW + 1) + i;
+              double lat, lon;
+              bool valid;
+              if (sx < mapRect_.x + halfW) {
+                double nx = (sx - cxL) / R;
+                double ny = (cy - sy) / R;
+                if (config_.mapZoom > 1.0) {
+                  nx = (nx * R - (float)config_.mapPanX) / (float)config_.mapZoom / R;
+                  ny = (ny * R + (float)config_.mapPanY) / (float)config_.mapZoom / R;
+                }
+                valid = inverseAzimuthal(nx, ny, deLat, deLon, lat, lon);
+              } else {
+                double nx = (sx - cxR) / R;
+                double ny = (cy - sy) / R;
+                if (config_.mapZoom > 1.0) {
+                  nx = (nx * R - (float)config_.mapPanX) / (float)config_.mapZoom / R;
+                  ny = (ny * R + (float)config_.mapPanY) / (float)config_.mapZoom / R;
+                }
+                valid = inverseAzimuthal(nx, ny, antiLat, antiLon, lat, lon);
+              }
+              if (valid) {
+                // Ensure UV coordinates are strictly within [0, 1] to avoid texture wrapping artifacts
+                float u = std::clamp(static_cast<float>((lon + 180.0) / 360.0), 0.0f, 1.0f);
+                float v = std::clamp(static_cast<float>((90.0 - lat) / 180.0), 0.0f, 1.0f);
+                mapVerts_[idx] = {{sx, sy}, {255, 255, 255, 255}, {u, v}};
+              } else {
+                mapVerts_[idx] = {{sx, sy}, {0, 0, 0, 0}, {0, 0}};
+              }
+            }
+          }
+        } else {
+          // Standard equirectangular-to-warped mesh
+          for (int j = 0; j <= gridH; ++j) {
+            float v = (float)j / gridH;
+            double lat = 90.0 - v * 180.0;
+            for (int i = 0; i <= gridW; ++i) {
+              float u = (float)i / gridW;
+              double lon = u * 360.0 - 180.0;
+              SDL_FPoint screen = latLonToScreen(lat, lon);
+              mapVerts_[j * (gridW + 1) + i] = {
+                  screen, {255, 255, 255, 255}, {u, v}};
+            }
           }
         }
 
-        // Also ensure indices are ready
-        if (nightIndices_.size() != (size_t)(gridW * gridH * 6)) {
-          nightIndices_.clear();
-          nightIndices_.reserve(gridW * gridH * 6);
+        // Build base-map index buffer with seam culling.
+        // Uses screen-x detection (not UV) because mapVerts_ is in lat/lon
+        // space and seam-crossing triangles have a full-width screen-x jump.
+        // Separate from nightIndices_ which is used by the screen-space night
+        // overlay mesh and is managed by renderNightOverlay().
+        if (mapBaseIndices_.size() != (size_t)(gridW * gridH * 6)) {
+          mapBaseIndices_.clear();
+          mapBaseIndices_.reserve(gridW * gridH * 6);
           for (int j = 0; j < gridH; ++j) {
             for (int i = 0; i < gridW; ++i) {
               int p0 = j * (gridW + 1) + i;
               int p1 = p0 + 1;
               int p2 = (j + 1) * (gridW + 1) + i;
               int p3 = p2 + 1;
-              nightIndices_.push_back(p0);
-              nightIndices_.push_back(p1);
-              nightIndices_.push_back(p2);
-              nightIndices_.push_back(p2);
-              nightIndices_.push_back(p1);
-              nightIndices_.push_back(p3);
+
+              bool wrap = false;
+              if (config_.projection == "azimuthal" ||
+                  config_.projection == "dual_azimuthal" ||
+                  std::abs(config_.mapCenterLon) > 0.001) {
+                float x0 = mapVerts_[p0].position.x;
+                float x1 = mapVerts_[p1].position.x;
+                float x2 = mapVerts_[p2].position.x;
+                float x3 = mapVerts_[p3].position.x;
+                float threshold = mapRect_.w * 0.5f;
+                if (std::abs(x0 - x1) > threshold ||
+                    std::abs(x0 - x2) > threshold ||
+                    std::abs(x1 - x3) > threshold) {
+                  wrap = true;
+                }
+              }
+
+              if (!wrap) {
+                mapBaseIndices_.push_back(p0);
+                mapBaseIndices_.push_back(p1);
+                mapBaseIndices_.push_back(p2);
+                mapBaseIndices_.push_back(p2);
+                mapBaseIndices_.push_back(p1);
+                mapBaseIndices_.push_back(p3);
+              }
             }
           }
         }
       }
 
       SDL_RenderGeometry(renderer, mapTex, mapVerts_.data(),
-                         (int)mapVerts_.size(), nightIndices_.data(),
-                         (int)nightIndices_.size());
+                         (int)mapVerts_.size(), mapBaseIndices_.data(),
+                         (int)mapBaseIndices_.size());
     } else {
       SDL_RenderCopy(renderer, mapTex, nullptr, &mapRect_);
     }
   }
 
-          renderPropagationOverlay(renderer);
-          renderMufRtOverlay(renderer);
-          renderWxMbOverlay(renderer);
-          renderNightOverlay(renderer);
-          renderGridOverlay(renderer);
+  // Star field: drawn AFTER the map so stars are visible in the black corner
+  // areas of Azimuthal and Robinson projections rather than underneath the map
+  // blit (which overwrites anything drawn before it in those corners).
+  renderStarField(renderer);
+
+  renderWxMbOverlay(renderer);
+  renderGribCloudOverlay(renderer);
+  renderMufRtOverlay(renderer);
+  renderNightOverlay(renderer);
+  renderPropagationOverlay(renderer);
+  
+  // Overlays (clipped to mapRect_)
+  SDL_Rect clipRect = mapRect_;
+  SDL_RenderSetClipRect(renderer, &clipRect);
+
+  // Render global references and boundaries
+  renderAuroraOverlay(renderer);
+  if (config_.showBorders)
+    renderCountryBorders(renderer);
+  renderGridOverlay(renderer);
+
+  // Render paths and dynamic markers
   renderGreatCircle(renderer);
 
-  renderMarker(renderer, state_->deLocation.lat, state_->deLocation.lon, 255,
-               165, 0);
-  if (state_->dxActive) {
-    renderMarker(renderer, state_->dxLocation.lat, state_->dxLocation.lon, 0,
-                 255, 0);
-  }
-
-  renderAuroraOverlay(renderer);
   renderSatellite(renderer);
+  renderAsteroidOverlay(renderer);
   renderSpotOverlay(renderer);
   renderDXClusterSpots(renderer);
-      renderADIFPins(renderer);
-      renderONTASpots(renderer);
-      renderBeacons(renderer);
-  
-      renderMarker(renderer, sunLat_, sunLon_, 255, 255, 0, MarkerShape::Circle,               true);
+  renderHeardMeSpots(renderer);
+  if (config_.showLotwQsos)
+    renderADIFPins(renderer);
+  renderONTASpots(renderer);
+  renderBeacons(renderer);
 
+  SDL_RenderSetClipRect(renderer, nullptr);
+
+  renderMarker(renderer, state_->deLocation.lat, state_->deLocation.lon,
+               themes.accent.r, themes.accent.g, themes.accent.b);
+  if (state_->dxActive) {
+    uint8_t r = themes.success.r;
+    uint8_t g = themes.success.g;
+    uint8_t b = themes.success.b;
+
+    if (state_->dxFreqKhz > 0) {
+      int bi = freqToBandIndex(state_->dxFreqKhz);
+      if (bi >= 0) {
+        r = kBands[bi].color.r;
+        g = kBands[bi].color.g;
+        b = kBands[bi].color.b;
+      }
+    }
+
+    renderMarker(renderer, state_->dxLocation.lat, state_->dxLocation.lon,
+                 r, g, b, MarkerShape::CircleWithDot);
+
+    // If manual map selection (no callsign), show the grid square label
+    if (state_->dxCallsign.empty() && !state_->dxGrid.empty()) {
+      SDL_FPoint sp = latLonToScreen(state_->dxLocation.lat, state_->dxLocation.lon);
+      SDL_Color color = {r, g, b, 255};
+      fontMgr_.catalog()->drawText(renderer, state_->dxGrid, static_cast<int>(sp.x) + 8,
+                                   static_cast<int>(sp.y), color, FontStyle::Tiny,
+                                   /*centered=*/false, /*rightAlign=*/false, /*vertCentered=*/true);
+    }
+  }
+
+  renderMarker(renderer, sunLat_, sunLon_, themes.warning.r, themes.warning.g,
+               0, MarkerShape::Circle, true);
+
+  if (config_.projection == "azimuthal" ||
+      config_.projection == "dual_azimuthal") {
+    renderAzimuthalMask(renderer);
+  }
+
+  // Render UI HUD elements and legends on top
   renderProjectionSelect(renderer);
   renderRssButton(renderer);
   renderOverlayInfo(renderer);
-  renderTooltip(renderer);
+  renderLegend(renderer);
+  renderWxMbLegend(renderer);
+  renderCloudLegend(renderer);
+  if (config_.showLocalPropGauge)
+    renderLocalPropGauge(renderer);
+
+  renderCalendarAlert(renderer);
+  renderDXAlert(renderer);
+  renderStartupBanner(renderer);
 
   // Note: MapViewMenu is rendered via renderModal() in the centralized modal
   // pass, not here. This prevents clipping to the map pane bounds.
 
-  SDL_SetRenderDrawColor(renderer, 80, 80, 80, 255);
+  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g,
+                         themes.border.b, themes.border.a);
   SDL_Rect border = {x_, y_, width_, height_};
   SDL_RenderDrawRect(renderer, &border);
 }
 
-void MapWidget::renderSatellite(SDL_Renderer *renderer) {
-  if (!predictor_ || !predictor_->isReady())
-    return;
-  SubSatPoint ssp = predictor_->subSatPoint();
-  if (config_.showSatTrack) {
-    renderSatFootprint(renderer, ssp.lat, ssp.lon, ssp.footprint);
-    renderSatGroundTrack(renderer);
-
-    SDL_FPoint pt = latLonToScreen(ssp.lat, ssp.lon);
-    int iconSz = std::max(16, std::min(mapRect_.w, mapRect_.h) / 25);
-    SDL_Texture *satTex = texMgr_.get(SAT_ICON_KEY);
-    if (satTex) {
-      SDL_FRect dst = {pt.x - iconSz / 2.0f, pt.y - iconSz / 2.0f,
-                       static_cast<float>(iconSz), static_cast<float>(iconSz)};
-      SDL_RenderCopyF(renderer, satTex, nullptr, &dst);
-    }
-  }
+void MapWidget::renderTooltipLayer(SDL_Renderer *renderer) {
+  renderTooltip(renderer);
+  renderDeMenu(renderer);
 }
 
-void MapWidget::renderSatFootprint(SDL_Renderer *renderer, double lat,
-                                   double lon, double footprintKm) {
-  if (footprintKm <= 0.0)
+void MapWidget::renderDeMenu(SDL_Renderer *renderer) {
+  if (!deMenuVisible_)
     return;
-  constexpr double kKmPerDeg = 111.32;
-  double angRadDeg = (footprintKm / 2.0) / kKmPerDeg;
-  double latRad = lat * M_PI / 180.0;
-  double cosLat = std::cos(latRad);
-  if (std::fabs(cosLat) < 0.01)
-    cosLat = 0.01;
 
-  // Low-memory mode: reduce footprint segments on KMSDRM
-  const int kSegments = useCompatibilityRenderPath_ ? 36 : 72;
-  SDL_RenderSetClipRect(renderer, &mapRect_);
-  std::vector<SDL_FPoint> segment;
-  SDL_FPoint prev{};
-  SDL_Texture *lineTex = texMgr_.get(LINE_AA_KEY);
+  ThemeColors themes = getThemeColors(theme_);
 
-  for (int i = 0; i <= kSegments; ++i) {
-    double theta = 2.0 * M_PI * i / kSegments;
-    double pLat = lat + angRadDeg * std::cos(theta);
-    double pLon = lon + angRadDeg * std::sin(theta) / cosLat;
-    while (pLon > 180.0)
-      pLon -= 360.0;
-    while (pLon < -180.0)
-      pLon += 360.0;
+  // Background
+  SDL_SetRenderDrawColor(renderer, themes.bg.r, themes.bg.g, themes.bg.b, 255);
+  SDL_RenderFillRect(renderer, &deMenuRect_);
 
-    if (i > 0) {
-      double prevLon =
-          lon + angRadDeg * std::sin(2.0 * M_PI * (i - 1) / kSegments) / cosLat;
-      while (prevLon > 180.0)
-        prevLon -= 360.0;
-      while (prevLon < -180.0)
-        prevLon += 360.0;
+  // Border
+  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g,
+                         themes.border.b, 255);
+  SDL_RenderDrawRect(renderer, &deMenuRect_);
 
-      if (std::abs(pLon - prevLon) > 180.0) {
-        // Crossing Date Line
-        double lon1 = prevLon;
-        double lon2 = pLon;
-        double lon2_adj = (lon2 < 0) ? lon2 + 360.0 : lon2 - 360.0;
-        double borderLon = (lon2 < 0) ? 180.0 : -180.0;
-        double f = (borderLon - lon1) / (lon2_adj - lon1);
-        double prevLat =
-            lat + angRadDeg * std::cos(2.0 * M_PI * (i - 1) / kSegments);
-        double borderLat = prevLat + f * (pLat - prevLat);
-
-        segment.push_back(latLonToScreen(borderLat, borderLon));
-        if (segment.size() >= 2) {
-          RenderUtils::drawPolylineTextured(renderer, lineTex, segment.data(),
-                                            static_cast<int>(segment.size()),
-                                            2.0f, {255, 255, 0, 120});
-        }
-        segment.clear();
-        segment.push_back(latLonToScreen(borderLat, -borderLon));
-      }
-    }
-
-    segment.push_back(latLonToScreen(pLat, pLon));
-  }
-  if (segment.size() >= 2) {
-    RenderUtils::drawPolylineTextured(renderer, lineTex, segment.data(),
-                                      static_cast<int>(segment.size()), 2.0f,
-                                      {255, 255, 0, 120});
-  }
-
-  SDL_RenderSetClipRect(renderer, nullptr);
+  // Text
+  auto *cat = fontMgr_.catalog();
+  cat->drawText(renderer, "Set DE Here", deMenuRect_.x + deMenuRect_.w / 2,
+                deMenuRect_.y + deMenuRect_.h / 2, themes.text, FontStyle::Fast,
+                true, false, true);
 }
 
-void MapWidget::renderSatGroundTrack(SDL_Renderer *renderer) {
-  if (cachedSatTrack_.size() < 2)
-    return;
-
-  SDL_RenderSetClipRect(renderer, &mapRect_);
-  SDL_Texture *lineTex = texMgr_.get(LINE_AA_KEY);
-  if (!lineTex)
-    return;
-
-  if (satTrackDirty_) {
-    satTrackVerts_.clear();
-    satTrackIndices_.clear();
-
-    float thickness = 1.5f;
-    float r = thickness / 2.0f;
-    SDL_Color color = {255, 200, 0, 150};
-
-    std::vector<SDL_FPoint> segment;
-    auto add_segment_geom = [&](const std::vector<SDL_FPoint> &seg) {
-      for (size_t i = 1; i < seg.size(); i++) {
-        SDL_FPoint p1 = seg[i - 1];
-        SDL_FPoint p2 = seg[i];
-        float dx = p2.x - p1.x;
-        float dy = p2.y - p1.y;
-        float len = std::sqrt(dx * dx + dy * dy);
-        if (len < 0.1f)
-          continue;
-
-        float nx = -dy / len * r;
-        float ny = dx / len * r;
-
-        int base = static_cast<int>(satTrackVerts_.size());
-        satTrackVerts_.push_back({{p1.x + nx, p1.y + ny}, color, {0, 0}});
-        satTrackVerts_.push_back({{p1.x - nx, p1.y - ny}, color, {0, 1}});
-        satTrackVerts_.push_back({{p2.x + nx, p2.y + ny}, color, {1, 0}});
-        satTrackVerts_.push_back({{p2.x - nx, p2.y - ny}, color, {1, 1}});
-
-        satTrackIndices_.push_back(base + 0);
-        satTrackIndices_.push_back(base + 1);
-        satTrackIndices_.push_back(base + 2);
-        satTrackIndices_.push_back(base + 1);
-        satTrackIndices_.push_back(base + 2);
-        satTrackIndices_.push_back(base + 3);
-      }
-    };
-
-    for (size_t i = 0; i < cachedSatTrack_.size(); ++i) {
-      if (i > 0) {
-        double lon0 = cachedSatTrack_[i - 1].lon;
-        double lon1 = cachedSatTrack_[i].lon;
-        if (std::fabs(lon0 - lon1) > 180.0) {
-          double lon1_adj = (lon1 < 0) ? lon1 + 360.0 : lon1 - 360.0;
-          double borderLon = (lon1 < 0) ? 180.0 : -180.0;
-          double f = (borderLon - lon0) / (lon1_adj - lon0);
-          double borderLat =
-              cachedSatTrack_[i - 1].lat +
-              f * (cachedSatTrack_[i].lat - cachedSatTrack_[i - 1].lat);
-
-          segment.push_back(latLonToScreen(borderLat, borderLon));
-          add_segment_geom(segment);
-          segment.clear();
-          segment.push_back(latLonToScreen(borderLat, -borderLon));
-        }
-      }
-      segment.push_back(
-          latLonToScreen(cachedSatTrack_[i].lat, cachedSatTrack_[i].lon));
-    }
-    if (segment.size() >= 2) {
-      add_segment_geom(segment);
-    }
-    satTrackDirty_ = false;
-  }
-
-  if (!satTrackVerts_.empty()) {
-    SDL_RenderGeometry(renderer, lineTex, satTrackVerts_.data(),
-                       (int)satTrackVerts_.size(), satTrackIndices_.data(),
-                       (int)satTrackIndices_.size());
-  }
-
-  SDL_RenderSetClipRect(renderer, nullptr);
-}
-
-void MapWidget::renderSpotOverlay(SDL_Renderer *renderer) {
-  if (!spotStore_)
-    return;
-
-  // Only show if Live Spots widget is enabled in any pane's rotation
-  bool widgetEnabled = false;
-  for (auto *pane : panes_) {
-    if (pane) {
-      const auto &rotation = pane->getRotation();
-      if (std::find(rotation.begin(), rotation.end(), WidgetType::LIVE_SPOTS) != rotation.end()) {
-        widgetEnabled = true;
-        break;
-      }
-    }
-  }
-  if (!widgetEnabled)
-    return;
-
-  auto data = spotStore_->snapshot();
-  if (!data->valid || data->spots.empty())
-    return;
-
-  bool anySelected = false;
-  for (int i = 0; i < kNumBands; ++i) {
-    if (data->selectedBands[i]) {
-      anySelected = true;
-      break;
-    }
-  }
-  if (!anySelected)
-    return;
-
-  SDL_RenderSetClipRect(renderer, &mapRect_);
-  LatLon de = state_->deLocation;
-  SDL_Texture *lineTex = texMgr_.get(LINE_AA_KEY);
-  SDL_Texture *markerTex = texMgr_.get("marker_square");
-  if (!lineTex || !markerTex)
-    return;
-
-  spotVerts_.clear();
-  spotIndices_.clear();
-  markerVerts_.clear();
-  markerIndices_.clear();
-
-  int renderedCount = 0;
-  const int MAX_MAP_SPOTS = useCompatibilityRenderPath_ ? 100 : 200;
-
-  for (const auto &spot : data->spots) {
-    if (renderedCount >= MAX_MAP_SPOTS)
-      break;
-
-    int bandIdx = freqToBandIndex(spot.freqKhz);
-    if (bandIdx < 0 || !data->selectedBands[bandIdx])
-      continue;
-
-    double lat, lon;
-    if (!Astronomy::gridToLatLon(spot.receiverGrid, lat, lon))
-      continue;
-
-    renderedCount++;
-    const auto &bc = kBands[bandIdx].color;
-    SDL_Color color = {bc.r, bc.g, bc.b, 180};
-    SDL_Color mColor = {bc.r, bc.g, bc.b, 255};
-
-    int segments = useCompatibilityRenderPath_ ? 20 : 100;
-    auto path = Astronomy::calculateGreatCirclePath(de, {lat, lon}, segments);
-
-    // Batch Lines
-    float thickness = 1.3f;
-
-    float r = thickness / 2.0f;
-
-    auto addLine = [&](SDL_FPoint p1, SDL_FPoint p2) {
-      float dx = p2.x - p1.x;
-      float dy = p2.y - p1.y;
-      float len = std::sqrt(dx * dx + dy * dy);
-      if (len < 0.1f)
-        return;
-
-      float nx = -dy / len * r;
-      float ny = dx / len * r;
-
-      int base = static_cast<int>(spotVerts_.size());
-      spotVerts_.push_back({{p1.x + nx, p1.y + ny}, color, {0, 0}});
-      spotVerts_.push_back({{p1.x - nx, p1.y - ny}, color, {0, 1}});
-      spotVerts_.push_back({{p2.x + nx, p2.y + ny}, color, {1, 0}});
-      spotVerts_.push_back({{p2.x - nx, p2.y - ny}, color, {1, 1}});
-
-      spotIndices_.push_back(base + 0);
-      spotIndices_.push_back(base + 1);
-      spotIndices_.push_back(base + 2);
-      spotIndices_.push_back(base + 1);
-      spotIndices_.push_back(base + 2);
-      spotIndices_.push_back(base + 3);
-    };
-
-    for (size_t i = 1; i < path.size(); ++i) {
-      double lon0 = path[i - 1].lon;
-      double lon1 = path[i].lon;
-
-      if (std::fabs(lon0 - lon1) > 180.0) {
-        double lon1_adj = (lon1 < 0) ? lon1 + 360.0 : lon1 - 360.0;
-        double borderLon = (lon1 < 0) ? 180.0 : -180.0;
-        double f = (borderLon - lon0) / (lon1_adj - lon0);
-        double borderLat =
-            path[i - 1].lat + f * (path[i].lat - path[i - 1].lat);
-
-        SDL_FPoint p0 = latLonToScreen(path[i - 1].lat, path[i - 1].lon);
-        SDL_FPoint pE1 = latLonToScreen(borderLat, borderLon);
-        addLine(p0, pE1);
-
-        SDL_FPoint pE2 = latLonToScreen(borderLat, -borderLon);
-        SDL_FPoint p1 = latLonToScreen(path[i].lat, path[i].lon);
-        addLine(pE2, p1);
-      } else {
-        SDL_FPoint p0 = latLonToScreen(path[i - 1].lat, path[i - 1].lon);
-        SDL_FPoint p1 = latLonToScreen(path[i].lat, path[i].lon);
-        addLine(p0, p1);
-      }
-    }
-
-    // Batch Marker (as a small quad)
-    SDL_FPoint mPt = latLonToScreen(lat, lon);
-    float mSize = 3.0f;
-    int mBase = static_cast<int>(markerVerts_.size());
-    markerVerts_.push_back({{mPt.x - mSize, mPt.y - mSize}, mColor, {0, 0}});
-    markerVerts_.push_back({{mPt.x + mSize, mPt.y - mSize}, mColor, {1, 0}});
-    markerVerts_.push_back({{mPt.x - mSize, mPt.y + mSize}, mColor, {0, 1}});
-    markerVerts_.push_back({{mPt.x + mSize, mPt.y + mSize}, mColor, {1, 1}});
-
-    markerIndices_.push_back(mBase + 0);
-    markerIndices_.push_back(mBase + 1);
-    markerIndices_.push_back(mBase + 2);
-    markerIndices_.push_back(mBase + 1);
-    markerIndices_.push_back(mBase + 2);
-    markerIndices_.push_back(mBase + 3);
-  }
-
-  if (!spotVerts_.empty()) {
-    SDL_RenderGeometry(renderer, lineTex, spotVerts_.data(),
-                       (int)spotVerts_.size(), spotIndices_.data(),
-                       (int)spotIndices_.size());
-  }
-  if (!markerVerts_.empty()) {
-    SDL_RenderGeometry(renderer, markerTex, markerVerts_.data(),
-                       (int)markerVerts_.size(), markerIndices_.data(),
-                       (int)markerIndices_.size());
-  }
-
-  SDL_RenderSetClipRect(renderer, nullptr);
-}
-
-void MapWidget::renderDXClusterSpots(SDL_Renderer *renderer) {
-  if (!dxcStore_)
-    return;
-  auto data = dxcStore_->snapshot();
-  if (data->spots.empty())
-    return;
-
-  SDL_RenderSetClipRect(renderer, &mapRect_);
-  SDL_Texture *lineTex = texMgr_.get(LINE_AA_KEY);
-
-  // Filter spots to render
-  std::vector<DXClusterSpot> spotsToRender;
-  if (data->hasSelection) {
-    spotsToRender.push_back(data->selectedSpot);
-  } else {
-    // Default: Show None
-    // If user wanted Show All, we'd copy all.
-    // But user asked: "NOT plot all spots on the map and only plot those
-    // clicked on" So default is empty.
-  }
-
-  for (const auto &spot : spotsToRender) {
-    if (spot.txLat == 0.0 && spot.txLon == 0.0)
-      continue;
-
-    // Determine color based on band
-    SDL_Color color = {255, 255, 255, 255}; // Default white
-    int bandIdx = freqToBandIndex(spot.freqKhz);
-    if (bandIdx >= 0) {
-      color = kBands[bandIdx].color;
-    }
-
-    // Draw path if RX location is known and different from TX
-    if ((spot.rxLat != 0.0 || spot.rxLon != 0.0) &&
-        (std::abs(spot.txLat - spot.rxLat) > 0.01 ||
-         std::abs(spot.txLon - spot.rxLon) > 0.01)) {
-
-      auto path = Astronomy::calculateGreatCirclePath(
-          {spot.rxLat, spot.rxLon}, {spot.txLat, spot.txLon}, 100);
-
-      std::vector<SDL_FPoint> segment;
-      SDL_Color lineColor = {color.r, color.g, color.b, 100};
-
-      for (size_t i = 0; i < path.size(); ++i) {
-        if (i > 0) {
-          double lon0 = path[i - 1].lon;
-          double lon1 = path[i].lon;
-          if (std::fabs(lon0 - lon1) > 180.0) {
-            double lon1_adj = (lon1 < 0) ? lon1 + 360.0 : lon1 - 360.0;
-            double borderLon = (lon1 < 0) ? 180.0 : -180.0;
-            double f = (borderLon - lon0) / (lon1_adj - lon0);
-            double borderLat =
-                path[i - 1].lat + f * (path[i].lat - path[i - 1].lat);
-
-            segment.push_back(latLonToScreen(borderLat, borderLon));
-            if (segment.size() >= 2) {
-              RenderUtils::drawPolylineTextured(
-                  renderer, lineTex, segment.data(),
-                  static_cast<int>(segment.size()), 1.0f, lineColor);
-            }
-            segment.clear();
-            segment.push_back(latLonToScreen(borderLat, -borderLon));
-          }
-        }
-        segment.push_back(latLonToScreen(path[i].lat, path[i].lon));
-      }
-      if (segment.size() >= 2) {
-        RenderUtils::drawPolylineTextured(renderer, lineTex, segment.data(),
-                                          static_cast<int>(segment.size()),
-                                          1.0f, lineColor);
-      }
-    }
-
-    // Plot transmitter as a small circle with band color
-    renderMarker(renderer, spot.txLat, spot.txLon, color.r, color.g, color.b,
-                 MarkerShape::Circle, true);
-  }
-  SDL_RenderSetClipRect(renderer, nullptr);
-}
-
-void MapWidget::renderADIFPins(SDL_Renderer *renderer) {
-  if (!adifStore_)
-    return;
-  auto stats = adifStore_->get();
-  if (!stats.valid || stats.recentQSOs.empty())
-    return;
-
-  SDL_RenderSetClipRect(renderer, &mapRect_);
-
-  for (const auto &qso : stats.recentQSOs) {
-    if (qso.lat == 0.0 && qso.lon == 0.0)
-      continue;
-
-    // Check filter
-    if (!stats.activeBandFilter.empty() && stats.activeBandFilter != "All") {
-      if (qso.band != stats.activeBandFilter)
-        continue;
-    }
-    if (!stats.activeModeFilter.empty() && stats.activeModeFilter != "All") {
-      if (qso.mode != stats.activeModeFilter)
-        continue;
-    }
-
-    // Determine color based on band
-    SDL_Color color = {255, 255, 255, 255}; // Default white
-    for (int i = 0; i < kNumBands; ++i) {
-      if (qso.band == kBands[i].name) {
-        color = kBands[i].color;
-        break;
-      }
-    }
-
-    renderMarker(renderer, qso.lat, qso.lon, color.r, color.g, color.b,
-                 MarkerShape::Circle, true);
-  }
-
-  SDL_RenderSetClipRect(renderer, nullptr);
-}
-
-void MapWidget::renderONTASpots(SDL_Renderer *renderer) {
-  if (!activityStore_)
-    return;
-
-  ActivityData data = activityStore_->get();
-  if (!data.hasSelection)
-    return;
-
-  const auto &spot = data.selectedSpot;
-  if (spot.lat == 0.0 && spot.lon == 0.0)
-    return;
-
-  SDL_RenderSetClipRect(renderer, &mapRect_);
-  SDL_Texture *lineTex = texMgr_.get(LINE_AA_KEY);
-
-  // Lime Green for POTA, Cyan for SOTA
-  SDL_Color color = (spot.program == "POTA") ? SDL_Color{50, 255, 50, 255}
-                                             : SDL_Color{0, 200, 255, 255};
-
-  LatLon de = state_->deLocation;
-  auto path = Astronomy::calculateGreatCirclePath(de, {spot.lat, spot.lon}, 100);
-
-  std::vector<SDL_FPoint> segment;
-  SDL_Color lineColor = {color.r, color.g, color.b, 100};
-
-  for (size_t i = 0; i < path.size(); ++i) {
-    if (i > 0) {
-      double lon0 = path[i - 1].lon;
-      double lon1 = path[i].lon;
-      if (std::fabs(lon0 - lon1) > 180.0) {
-        double lon1_adj = (lon1 < 0) ? lon1 + 360.0 : lon1 - 360.0;
-        double borderLon = (lon1 < 0) ? 180.0 : -180.0;
-        double f = (borderLon - lon0) / (lon1_adj - lon0);
-        double borderLat = path[i - 1].lat + f * (path[i].lat - path[i - 1].lat);
-
-        segment.push_back(latLonToScreen(borderLat, borderLon));
-        if (segment.size() >= 2) {
-          RenderUtils::drawPolylineTextured(renderer, lineTex, segment.data(),
-                                            static_cast<int>(segment.size()),
-                                            1.0f, lineColor);
-        }
-        segment.clear();
-        segment.push_back(latLonToScreen(borderLat, -borderLon));
-      }
-    }
-    segment.push_back(latLonToScreen(path[i].lat, path[i].lon));
-  }
-  if (segment.size() >= 2) {
-    RenderUtils::drawPolylineTextured(renderer, lineTex, segment.data(),
-                                      static_cast<int>(segment.size()), 1.0f,
-                                      lineColor);
-  }
-
-  // Use Square markers for ONTA to differentiate from DX Cluster (Circle)
-  renderMarker(renderer, spot.lat, spot.lon, color.r, color.g, color.b,
-               MarkerShape::Square, true);
-
-  SDL_RenderSetClipRect(renderer, nullptr);
-}
-
-void MapWidget::renderBeacons(SDL_Renderer *renderer) {
-  if (!config_.showBeacons || !beacons_)
-    return;
-
-  // Only show if NCDXF widget is enabled in any pane's rotation
-  bool widgetEnabled = false;
-  for (auto *pane : panes_) {
-    if (pane) {
-      const auto &rotation = pane->getRotation();
-      if (std::find(rotation.begin(), rotation.end(), WidgetType::NCDXF) != rotation.end()) {
-        widgetEnabled = true;
-        break;
-      }
-    }
-  }
-  if (!widgetEnabled)
-    return;
-
-  auto active = beacons_->getActiveBeacons();
-
-  SDL_RenderSetClipRect(renderer, &mapRect_);
-
-  for (size_t i = 0; i < NCDXF_BEACONS.size(); ++i) {
-    const auto &b = NCDXF_BEACONS[i];
-
-    // Check if this beacon is in the active list
-    bool isTransmitting = false;
-    for (const auto &ab : active) {
-      if (ab.index == (int)i) {
-        isTransmitting = true;
-        break;
-      }
-    }
-
-    if (isTransmitting) {
-      // Bright Yellow for transmitting
-      renderMarker(renderer, b.lat, b.lon, 255, 255, 0, MarkerShape::Circle,
-                   true);
-    } else {
-      // Dim Gray for idle
-      renderMarker(renderer, b.lat, b.lon, 100, 100, 100, MarkerShape::Circle,
-                   true);
-    }
-  }
-
-  SDL_RenderSetClipRect(renderer, nullptr);
-}
-
-void MapWidget::renderMufRtOverlay(SDL_Renderer *renderer) {
-  if (config_.propOverlay != PropOverlayType::Muf)
-    return;
-
-  // MUF is now handled by renderPropagationOverlay using internal grid
-}
-
-void MapWidget::renderPropagationOverlay(SDL_Renderer *renderer) {
-  if (config_.propOverlay == PropOverlayType::None)
-    return;
-
-  if (!propTexture_)
-    return;
-
-  SDL_SetTextureAlphaMod(propTexture_, (Uint8)(config_.mufRtOpacity * 2.55f));
-  SDL_SetTextureBlendMode(propTexture_, SDL_BLENDMODE_BLEND);
-
-  SDL_RenderSetClipRect(renderer, &mapRect_);
-
-  // Geometry buffer management
-  const int gridW = useCompatibilityRenderPath_ ? 48 : 96;
-  const int gridH = useCompatibilityRenderPath_ ? 24 : 48;
-
-  if (propVerts_.size() != (size_t)((gridW + 1) * (gridH + 1))) {
-    propVerts_.resize((gridW + 1) * (gridH + 1));
-    propIndices_.clear();
-    propIndices_.reserve(gridW * gridH * 6);
-    for (int j = 0; j < gridH; ++j) {
-      for (int i = 0; i < gridW; ++i) {
-        int p0 = j * (gridW + 1) + i;
-        int p1 = p0 + 1;
-        int p2 = (j + 1) * (gridW + 1) + i;
-        int p3 = p2 + 1;
-        propIndices_.push_back(p0);
-        propIndices_.push_back(p1);
-        propIndices_.push_back(p2);
-        propIndices_.push_back(p2);
-        propIndices_.push_back(p1);
-        propIndices_.push_back(p3);
-      }
-    }
-  }
-
-  // Update warped vertices if projection or sun changed (we reuse projection math from night)
-  // But unlike night, propagation isn't tied to sun, so just projection.
-  static std::string lastPropProj = "";
-  if (lastPropProj != config_.projection) {
-    for (int j = 0; j <= gridH; ++j) {
-      for (int i = 0; i <= gridW; ++i) {
-        int idx = j * (gridW + 1) + i;
-        double lat = 90.0 - (double)j * 180.0 / gridH;
-        double lon = (double)i * 360.0 / gridW - 180.0;
-
-        SDL_FPoint pt = latLonToScreen(lat, lon);
-        float u = (float)i / gridW;
-        float v = (float)j / gridH;
-
-        // Hide vertices outside map area (for Azimuthal mostly)
-        if (pt.x < mapRect_.x || pt.x > mapRect_.x + mapRect_.w ||
-            pt.y < mapRect_.y || pt.y > mapRect_.y + mapRect_.h) {
-          propVerts_[idx] = {{pt.x, pt.y}, {0, 0, 0, 0}, {u, v}};
-        } else {
-          propVerts_[idx] = {{pt.x, pt.y}, {255, 255, 255, 255}, {u, v}};
-        }
-      }
-    }
-    lastPropProj = config_.projection;
-  }
-
-  if (config_.projection == "robinson" || config_.projection == "azimuthal") {
-    // Note: for azimuthal, screenToLatLon handles the projection warping
-    SDL_RenderGeometry(renderer, propTexture_, propVerts_.data(),
-                       (int)propVerts_.size(), propIndices_.data(),
-                       (int)propIndices_.size());
-  } else {
-    SDL_RenderCopy(renderer, propTexture_, nullptr, &mapRect_);
-  }
-
-  SDL_RenderSetClipRect(renderer, nullptr);
-}
-
-void MapWidget::renderWxMbOverlay(SDL_Renderer *renderer) {
-  if (config_.weatherOverlay != WeatherOverlayType::WxMb)
-    return;
-  if (!wxmb_)
-    return;
-  SDL_Texture *tex = wxmb_->getTexture(renderer, mapRect_.w, mapRect_.h);
-  if (!tex)
-    return;
-  SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-  SDL_SetTextureAlphaMod(tex, 180);
-  SDL_RenderSetClipRect(renderer, &mapRect_);
-  SDL_RenderCopy(renderer, tex, nullptr, &mapRect_);
-  SDL_RenderSetClipRect(renderer, nullptr);
+// DRAP absorption color: SDL_PIXELFORMAT_RGBA32 little-endian packing
+// pixels[i] = (a << 24) | (b << 16) | (g << 8) | r
+static uint32_t drapColor(float mhz, const std::string &variant) {
+  float t = std::min(mhz / 30.0f, 1.0f);
+  SDL_Color c = MapWidget::getPropColor(PropOverlayType::Drap, t, variant);
+  uint8_t a = (mhz < 0.1f) ? 0 : (mhz < 5.0f ? 80 : (mhz < 15.0f ? 160 : 200));
+  return (static_cast<uint32_t>(a) << 24) |
+         (static_cast<uint32_t>(c.b) << 16) |
+         (static_cast<uint32_t>(c.g) << 8) |
+         static_cast<uint32_t>(c.r);
 }
 
 void MapWidget::updatePropagationOverlay() {
   if (config_.propOverlay == PropOverlayType::None) {
+    return;
+  }
+
+  // DRAP grid: read synchronously from drapStore_, upload texture on main
+  // thread
+  if (config_.propOverlay == PropOverlayType::Drap) {
+    if (!drapStore_)
+      return;
+    auto grid = drapStore_->get();
+    LOG_D("MapWidget", "DRAP update: valid={} rows={} cols={} cells={}",
+          grid.valid, grid.rows, grid.cols, (int)grid.cells.size());
+    if (!grid.valid || grid.cells.empty() || grid.cols <= 0 || grid.rows <= 0) {
+      // Clear stale texture from previous overlay so nothing is rendered
+      if (propTexture_)
+        MemoryMonitor::getInstance().destroyTexture(propTexture_);
+      if (auroraTexture_)
+        MemoryMonitor::getInstance().destroyTexture(auroraTexture_);
+      propTexture_ = nullptr;
+      auroraTexture_ = nullptr;
+      return;
+    }
+
+    SDL_Renderer *renderer = cachedRenderer_;
+    if (!renderer)
+      return;
+
+    // Recreate propTexture_ if dimensions differ
+    if (propTexture_) {
+      int texW = 0, texH = 0;
+      SDL_QueryTexture(propTexture_, nullptr, nullptr, &texW, &texH);
+      if (texW != grid.cols || texH != grid.rows) {
+        MemoryMonitor::getInstance().destroyTexture(propTexture_);
+        propTexture_ = nullptr;
+      }
+    }
+    if (!propTexture_) {
+      propTexture_ =
+          SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                            SDL_TEXTUREACCESS_STATIC, grid.cols, grid.rows);
+      if (propTexture_)
+        MemoryMonitor::getInstance().addVram((int64_t)grid.cols * grid.rows * 4);
+      SDL_SetTextureBlendMode(propTexture_, SDL_BLENDMODE_BLEND);
+    }
+    if (!propTexture_)
+      return;
+
+    std::vector<uint32_t> pixels(grid.cells.size());
+    for (int i = 0; i < (int)grid.cells.size(); i++)
+      pixels[i] = drapColor(grid.cells[i], config_.propColormap);
+    SDL_UpdateTexture(propTexture_, nullptr, pixels.data(),
+                      grid.cols * sizeof(uint32_t));
+    return;
+  }
+
+  // Heatmap data comes from ReachProvider via onPropDataReady() callback —
+  // not from PropEngine.  Skip the engine computation entirely.
+  if (config_.propOverlay == PropOverlayType::Heatmap) {
+    // If we just switched TO Heatmap, destroy the stale texture from the
+    // previous overlay so nothing renders until fresh heatmap data arrives.
+    if (lastPropType_ != PropOverlayType::Heatmap && propTexture_) {
+      MemoryMonitor::getInstance().destroyTexture(propTexture_);
+      propTexture_ = nullptr;
+    }
     return;
   }
 
@@ -1669,47 +1277,66 @@ void MapWidget::updatePropagationOverlay() {
   params.txLon = state_->deLocation.lon;
 
   auto getMhz = [](const std::string &band) -> double {
-    if (band == "80m") return 3.5;
-    if (band == "60m") return 5.3;
-    if (band == "40m") return 7.0;
-    if (band == "30m") return 10.1;
-    if (band == "20m") return 14.1;
-    if (band == "17m") return 18.1;
-    if (band == "15m") return 21.1;
-    if (band == "12m") return 24.9;
-    if (band == "10m") return 28.4;
-    if (band == "6m")  return 50.1;
+    if (band == "80m")
+      return 3.5;
+    if (band == "60m")
+      return 5.3;
+    if (band == "40m")
+      return 7.0;
+    if (band == "30m")
+      return 10.1;
+    if (band == "20m")
+      return 14.1;
+    if (band == "17m")
+      return 18.1;
+    if (band == "15m")
+      return 21.1;
+    if (band == "12m")
+      return 24.9;
+    if (band == "10m")
+      return 28.4;
+    if (band == "6m")
+      return 50.1;
     return 14.1;
   };
 
   params.mhz = getMhz(config_.propBand);
   params.watts = config_.propPower;
   params.mode = config_.propMode;
-  params.toa = 3;
-  params.path = 0;
+  params.toa = (int)config_.propToa;
+  params.path = config_.propPath;
+  params.antGainDB = config_.propAntGain;
 
   SolarData sw{};
   if (solar_) {
     sw = solar_->get();
   }
 
-  // outputType: 0=MUF, 1=Reliability, 2=TOA
+  // outputType: 0=MUF (foF2×M3000 at pixel location), 1=Reliability, 2=TOA
   int outputType = 0;
   if (config_.propOverlay == PropOverlayType::Reliability) {
-      outputType = 1;
+    outputType = 1;
   } else if (config_.propOverlay == PropOverlayType::Toa) {
-      outputType = 2;
+    outputType = 2;
   }
-  
+  // Voacap → outputType=0 (CCIR-predicted MUF, matches original CM_MUF_V)
+
   PropOverlayType overlayType = config_.propOverlay;
-  
+
   // MUF (RT) uses real-time ionosonde data; VOACAP/Reliability use solar models
-  auto *ionoProvider = (overlayType == PropOverlayType::Muf) ? iono_ : nullptr;
+  std::shared_ptr<IonosondeProvider> provider =
+      (overlayType == PropOverlayType::Muf) ? iono_ : nullptr;
+
+  // Use VoacapEngine for CCIR-model overlays; PropEngine for real-time MUF (ionosonde)
+  bool useVoacap = (overlayType == PropOverlayType::Voacap  ||
+                    overlayType == PropOverlayType::Reliability ||
+                    overlayType == PropOverlayType::Toa);
 
   WorkerService::getInstance().submitTask(
-      [params, sw, ionoProvider, outputType, overlayType]() {
-        auto grid =
-            PropEngine::generateGrid(params, sw, ionoProvider, outputType);
+      [params, sw, provider, outputType, overlayType, useVoacap]() {
+        auto grid = useVoacap
+            ? VoacapEngine::generateGrid(params, sw, nullptr, outputType)
+            : PropEngine::generateGrid(params, sw, provider.get(), outputType);
 
         auto *result = new std::vector<float>(std::move(grid));
         SDL_Event event;
@@ -1726,83 +1353,46 @@ void MapWidget::onPropDataReady(PropOverlayType type,
   if (grid.size() != PropEngine::MAP_W * PropEngine::MAP_H)
     return;
 
-  // Create/recreate texture if needed
-  // We use standard SDL_Renderer from main, but MapWidget doesn't store it.
-  // We'll use the one from the last render call or just create it lazily.
-  // Actually, we can't create textures on background threads, and this
-  // method is called on the MAIN thread via SDL_PushEvent handler.
+  lastPropType_ = type;
+  lastPropGrid_ = grid;
 
-  // We need a renderer. We'll grab it from the window.
-  SDL_Window *win = SDL_GL_GetCurrentWindow();
-  if (!win) return;
-  SDL_Renderer *renderer = SDL_GetRenderer(win);
-  if (!renderer) return;
+  // Use the renderer cached during the last render() call.
+  SDL_Renderer *renderer = cachedRenderer_;
+  if (!renderer)
+    return;
 
   if (!propTexture_) {
     propTexture_ = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
                                      SDL_TEXTUREACCESS_STATIC,
                                      PropEngine::MAP_W, PropEngine::MAP_H);
+    if (!propTexture_)
+      return;
+    MemoryMonitor::getInstance().addVram((int64_t)PropEngine::MAP_W * PropEngine::MAP_H * 4);
+    SDL_SetTextureBlendMode(propTexture_, SDL_BLENDMODE_BLEND);
   }
 
   std::vector<uint32_t> pixels(grid.size());
   float maxVal;
-  if (type == PropOverlayType::Reliability) maxVal = 100.0f;
-  else if (type == PropOverlayType::Toa)    maxVal = 40.0f;
-  else                                       maxVal = 50.0f; // MUF
+  if (type == PropOverlayType::Reliability)
+    maxVal = 100.0f;
+  else if (type == PropOverlayType::Voacap)
+    maxVal = 54.0f;  // MUF(3000) in MHz — extend to 6m (54 MHz)
+  else if (type == PropOverlayType::Toa)
+    maxVal = 40.0f;
+  else if (type == PropOverlayType::Heatmap)
+    maxVal = 1.0f;  // ReachProvider normalizes grid to 0..1
+  else
+    maxVal = 54.0f;  // MUF — extend to 6m (54 MHz)
 
   for (size_t i = 0; i < grid.size(); ++i) {
     float val = grid[i];
     float t = val / maxVal;
     t = std::max(0.0f, std::min(t, 1.0f));
 
-    uint8_t r = 0, g = 0, b = 0;
-    if (type == PropOverlayType::Reliability) {
-        // Reliability: Grey -> Yellow -> Green
-        if (t < 0.5f) {
-            float f = t / 0.5f;
-            r = (uint8_t)(100 + f * 155);
-            g = (uint8_t)(100 + f * 155);
-            b = 100;
-        } else {
-            float f = (t - 0.5f) / 0.5f;
-            r = (uint8_t)(255 * (1.0f - f));
-            g = 255;
-            b = (uint8_t)(100 * (1.0f - f));
-        }
-    } else if (type == PropOverlayType::Toa) {
-        // TOA: low angle = green (favorable long DX), high angle = red (steep/local)
-        // t=0 → transparent (no path); t>0 rendered green→yellow→red
-        if (t < 0.5f) {
-            float f = t * 2.0f;
-            r = (uint8_t)(f * 255.0f);
-            g = 200;
-            b = 0;
-        } else {
-            float f = (t - 0.5f) * 2.0f;
-            r = 255;
-            g = (uint8_t)((1.0f - f) * 200.0f);
-            b = 0;
-        }
-    } else {
-        // Jet-like colormap for MUF
-        if (t < 0.25f) { // Blue -> Cyan
-          float f = t / 0.25f;
-          b = 255;
-          g = (uint8_t)(f * 255.0f);
-        } else if (t < 0.5f) { // Cyan -> Green
-          float f = (t - 0.25f) / 0.25f;
-          g = 255;
-          b = (uint8_t)((1.0f - f) * 255.0f);
-        } else if (t < 0.75f) { // Green -> Yellow
-          float f = (t - 0.5f) / 0.25f;
-          g = 255;
-          r = (uint8_t)(f * 255.0f);
-        } else { // Yellow -> Red
-          float f = (t - 0.75f) / 0.25f;
-          r = 255;
-          g = (uint8_t)((1.0f - f) * 255.0f);
-        }
-    }
+    SDL_Color c = getPropColor(type, t, config_.propColormap);
+    uint8_t r = c.r;
+    uint8_t g = c.g;
+    uint8_t b = c.b;
 
     uint8_t a = (val > 0.1f) ? 200 : 0;
     pixels[i] = (a << 24) | (b << 16) | (g << 8) | r;
@@ -1812,96 +1402,259 @@ void MapWidget::onPropDataReady(PropOverlayType type,
                     PropEngine::MAP_W * sizeof(uint32_t));
 }
 
+void MapWidget::forcePropUpdate() {
+  if (lastPropGrid_.empty())
+    return;
+  onPropDataReady(lastPropType_, lastPropGrid_);
+}
+
+SDL_Color MapWidget::getPropColor(PropOverlayType type, float t,
+                                 const std::string &variant) {
+  t = std::max(0.0f, std::min(t, 1.0f));
+  uint8_t r = 0, g = 0, b = 0;
+  bool vibrant = (variant == "vibrant");
+
+  if (variant == "custom") {
+    const auto &ovr = ConfigManager::instance().getConfig().colorOverrides;
+    auto getOvrColor = [&](const std::string &key, SDL_Color fallback) {
+      auto it = ovr.find(key);
+      return (it != ovr.end()) ? it->second : fallback;
+    };
+
+    SDL_Color c0 = getOvrColor("prop_color_0", {150, 0, 0, 255});
+    SDL_Color c25 = getOvrColor("prop_color_25", {255, 150, 0, 255});
+    SDL_Color c50 = getOvrColor("prop_color_50", {255, 255, 0, 255});
+    SDL_Color c75 = getOvrColor("prop_color_75", {0, 255, 255, 255});
+    SDL_Color c100 = getOvrColor("prop_color_100", {255, 255, 255, 255});
+
+    SDL_Color ca, cb;
+    float f;
+    if (t < 0.25f) {
+      ca = c0; cb = c25; f = t / 0.25f;
+    } else if (t < 0.5f) {
+      ca = c25; cb = c50; f = (t - 0.25f) / 0.25f;
+    } else if (t < 0.75f) {
+      ca = c50; cb = c75; f = (t - 0.5f) / 0.25f;
+    } else {
+      ca = c75; cb = c100; f = (t - 0.75f) / 0.25f;
+    }
+    r = (uint8_t)(ca.r + f * (cb.r - ca.r));
+    g = (uint8_t)(ca.g + f * (cb.g - ca.g));
+    b = (uint8_t)(ca.b + f * (cb.b - ca.b));
+    return {r, g, b, 255};
+  }
+
+  if (type == PropOverlayType::Reliability) {
+    if (vibrant) {
+      // Vibrant Reliability: Red -> Yellow -> Green -> Cyan -> White
+      if (t < 0.25f) {
+        float f = t / 0.25f;
+        r = (uint8_t)(150 + f * 105);
+        g = (uint8_t)(f * 150);
+        b = 0;
+      } else if (t < 0.5f) {
+        float f = (t - 0.25f) / 0.25f;
+        r = 255;
+        g = (uint8_t)(150 + f * 105);
+        b = 0;
+      } else if (t < 0.75f) {
+        float f = (t - 0.5f) / 0.25f;
+        r = (uint8_t)(255 * (1.0f - f));
+        g = 255;
+        b = (uint8_t)(f * 255);
+      } else {
+        float f = (t - 0.75f) / 0.25f;
+        r = (uint8_t)(f * 255);
+        g = 255;
+        b = 255;
+      }
+    } else {
+      // Muted Reliability: Soft Grey -> Pastel Yellow -> Soft Green
+      if (t < 0.5f) {
+        float f = t / 0.5f;
+        r = (uint8_t)(80 + f * 100);
+        g = (uint8_t)(80 + f * 100);
+        b = 80;
+      } else {
+        float f = (t - 0.5f) / 0.5f;
+        r = (uint8_t)(180 * (1.0f - f));
+        g = (uint8_t)(180 + f * 20); // soft green-cyan
+        b = (uint8_t)(80 * (1.0f - f));
+      }
+    }
+  } else if (type == PropOverlayType::Toa) {
+    if (vibrant) {
+      if (t < 0.5f) {
+        float f = t * 2.0f;
+        r = (uint8_t)(f * 255);
+        g = 255;
+        b = 0;
+      } else {
+        float f = (t - 0.5f) * 2.0f;
+        r = 255;
+        g = (uint8_t)((1.0f - f) * 255);
+        b = 0;
+      }
+    } else {
+      // Muted TOA: Soft Yellow -> Dusty Orange
+      if (t < 0.5f) {
+        float f = t * 2.0f;
+        r = (uint8_t)(160 + f * 40);
+        g = 180;
+        b = 120;
+      } else {
+        float f = (t - 0.5f) * 2.0f;
+        r = 200;
+        g = (uint8_t)(180 - f * 80);
+        b = (uint8_t)(120 - f * 40);
+      }
+    }
+  } else if (type == PropOverlayType::Heatmap) {
+    if (vibrant) {
+      if (t < 0.25f) {
+        float f = t / 0.25f;
+        r = (uint8_t)(f * 255);
+        g = 0;
+        b = (uint8_t)((1.0f - f) * 100);
+      } else if (t < 0.5f) {
+        float f = (t - 0.25f) / 0.25f;
+        r = 255;
+        g = (uint8_t)(f * 150);
+        b = 0;
+      } else if (t < 0.75f) {
+        float f = (t - 0.5f) / 0.25f;
+        r = 255;
+        g = (uint8_t)(150 + f * 105);
+        b = (uint8_t)(f * 100);
+      } else {
+        float f = (t - 0.75f) / 0.25f;
+        r = 255;
+        g = 255;
+        b = (uint8_t)(100 + f * 155);
+      }
+    } else {
+      // Muted Heatmap: Dusty Purple/Red -> Pastel Yellow -> Pale Cyan
+      if (t < 0.25f) {
+        float f = t / 0.25f;
+        r = (uint8_t)(100 + f * 50);
+        g = 100;
+        b = (uint8_t)(150 - f * 50);
+      } else if (t < 0.5f) {
+        float f = (t - 0.25f) / 0.25f;
+        r = (uint8_t)(150 + f * 50);
+        g = (uint8_t)(100 + f * 50);
+        b = 100;
+      } else if (t < 0.75f) {
+        float f = (t - 0.5f) / 0.25f;
+        r = 200;
+        g = (uint8_t)(150 + f * 50);
+        b = (uint8_t)(100 + f * 50);
+      } else {
+        float f = (t - 0.75f) / 0.25f;
+        r = (uint8_t)(200 - f * 50);
+        g = (uint8_t)(200 + f * 30);
+        b = (uint8_t)(150 + f * 80);
+      }
+    }
+  } else if (type == PropOverlayType::Drap) {
+    if (vibrant) {
+      if (t < 0.33f) { // yellow
+        r = 255; g = 255; b = 0;
+      } else if (t < 0.66f) { // orange
+        r = 255; g = 140; b = 0;
+      } else { // red
+        r = 220; g = 50; b = 50;
+      }
+    } else {
+      // Muted DRAP: Soft Gold -> Terracotta -> Brick
+      if (t < 0.33f) {
+        r = 170; g = 170; b = 80;
+      } else if (t < 0.66f) {
+        r = 180; g = 120; b = 70;
+      } else {
+        r = 160; g = 80; b = 80;
+      }
+    }
+  } else {
+    if (vibrant) {
+      // Vibrant MUF: original HamClock d_scale ramp (0-35 MHz)
+      // black → purple → blue → cyan → green → yellow → orange → red
+      struct { float t; uint8_t r, g, b; } stops[] = {
+        {0.000f,   0,   0,   0},
+        {0.114f,  78,  19, 138},
+        {0.257f,   0,  30, 245},
+        {0.429f, 120, 251, 214},
+        {0.571f, 120, 250,  77},
+        {0.771f, 254, 253,  84},
+        {0.857f, 236, 111,  45},
+        {1.000f, 233,  51,  35},
+      };
+      constexpr int N = 8;
+      int i = N - 2;
+      for (int k = 0; k < N - 1; ++k) {
+        if (t <= stops[k + 1].t) { i = k; break; }
+      }
+      float span = stops[i + 1].t - stops[i].t;
+      float f = (span > 0.0f) ? (t - stops[i].t) / span : 1.0f;
+      r = (uint8_t)(stops[i].r + f * (stops[i+1].r - stops[i].r));
+      g = (uint8_t)(stops[i].g + f * (stops[i+1].g - stops[i].g));
+      b = (uint8_t)(stops[i].b + f * (stops[i+1].b - stops[i].b));
+    } else {
+      // Muted MUF: Pastel rainbow with greyish base
+      struct { float t; uint8_t r, g, b; } stops[] = {
+        {0.000f,  40,  40,  60}, // Dark Grey-Blue
+        {0.200f,  80,  90, 160}, // Muted Indigo
+        {0.400f,  90, 160, 150}, // Muted Teal
+        {0.600f, 100, 170,  90}, // Muted Green
+        {0.800f, 180, 170,  80}, // Muted Yellow-Gold
+        {1.000f, 180,  90,  80}, // Muted Red-Brick
+      };
+      constexpr int N = 6;
+      int i = N - 2;
+      for (int k = 0; k < N - 1; ++k) {
+        if (t <= stops[k + 1].t) { i = k; break; }
+      }
+      float span = stops[i + 1].t - stops[i].t;
+      float f = (span > 0.0f) ? (t - stops[i].t) / span : 1.0f;
+      r = (uint8_t)(stops[i].r + f * (stops[i+1].r - stops[i].r));
+      g = (uint8_t)(stops[i].g + f * (stops[i+1].g - stops[i].g));
+      b = (uint8_t)(stops[i].b + f * (stops[i+1].b - stops[i].b));
+    }
+  }
+
+  return {r, g, b, 255};
+}
 
 void MapWidget::onResize(int x, int y, int w, int h) {
   Widget::onResize(x, y, w, h);
   recalcMapRect();
-  if (nightOverlayTexture_) {
-    MemoryMonitor::getInstance().destroyTexture(nightOverlayTexture_);
-  }
   // Invalidate all cached geometry that depends on screen coordinates
   gridDirty_ = true;
+  borderDirty_ = true;
   greatCircleDirty_ = true;
   satTrackDirty_ = true;
-  mapVerts_.clear(); // Also force map mesh regen
+  mapVerts_.clear();  // Also force map mesh regen
+  auroraVerts_.clear();  // Force aurora mesh regen (positions depend on mapRect_)
 }
 
 // --- Tooltip Rendering ---
 
-void MapWidget::renderTooltip(SDL_Renderer *renderer) {
-  if (!tooltip_.visible || tooltip_.text.empty()) {
-    // Clean up cached texture when tooltip hidden
-    MemoryMonitor::getInstance().destroyTexture(tooltip_.cachedTexture);
-    tooltip_.cachedText.clear();
-    return;
-  }
-
-  // Fade out after 3 seconds of no motion
-  uint32_t age = SDL_GetTicks() - tooltip_.timestamp;
-  if (age > 3000) {
-    tooltip_.visible = false;
-    MemoryMonitor::getInstance().destroyTexture(tooltip_.cachedTexture);
-    tooltip_.cachedText.clear();
-    return;
-  }
-
-  int tw = 0, th = 0;
-  int ptSize = std::max(9, height_ / 40);
-
-  // Only create new texture if text changed
-  if (tooltip_.text != tooltip_.cachedText || !tooltip_.cachedTexture) {
-    // Clean up old texture
-    MemoryMonitor::getInstance().destroyTexture(tooltip_.cachedTexture);
-
-    // Create new texture
-    tooltip_.cachedTexture = fontMgr_.renderText(
-        renderer, tooltip_.text, {255, 255, 255, 255}, ptSize, &tw, &th);
-
-    if (!tooltip_.cachedTexture) {
-      LOG_E("MapWidget", "Failed to create tooltip texture: {}",
-            SDL_GetError());
-      return;
-    }
-
-    tooltip_.cachedText = tooltip_.text;
-    tooltip_.cachedW = tw;
-    tooltip_.cachedH = th;
-  } else {
-    // Reuse cached texture
-    tw = tooltip_.cachedW;
-    th = tooltip_.cachedH;
-  }
-
-  int padX = 6, padY = 3;
-  int boxW = tw + padX * 2;
-  int boxH = th + padY * 2;
-
-  // Position: offset above cursor, clamped to widget bounds
-  int bx = tooltip_.x - boxW / 2;
-  int by = tooltip_.y - boxH - 12;
-  if (bx < x_)
-    bx = x_;
-  if (bx + boxW > x_ + width_)
-    bx = x_ + width_ - boxW;
-  if (by < y_)
-    by = tooltip_.y + 16; // flip below cursor
-
-  // Background
-  SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-  SDL_SetRenderDrawColor(renderer, 20, 20, 20, 210);
-  SDL_Rect bg = {bx, by, boxW, boxH};
-  SDL_RenderFillRect(renderer, &bg);
-
-  // Border
-  SDL_SetRenderDrawColor(renderer, 100, 100, 100, 200);
-  SDL_RenderDrawRect(renderer, &bg);
-
-  // Text (using cached texture)
-  SDL_Rect dst = {bx + padX, by + padY, tw, th};
-  SDL_RenderCopy(renderer, tooltip_.cachedTexture, nullptr, &dst);
-}
 
 // --- Semantic API ---
+
+bool MapWidget::onKeyDown(SDL_Keycode key, Uint16 mod) {
+  if (mapViewMenu_->isVisible()) {
+    return mapViewMenu_->onKeyDown(key, mod);
+  }
+  return false;
+}
+
+bool MapWidget::onTextInput(const char *text) {
+  if (mapViewMenu_->isVisible()) {
+    return mapViewMenu_->onTextInput(text);
+  }
+  return false;
+}
 
 std::string MapWidget::getName() const { return "Map"; }
 
@@ -1963,14 +1716,12 @@ nlohmann::json MapWidget::getDebugData() const {
   }
 
   // Spot counts
-  if (spotStore_) {
-    auto sd = spotStore_->snapshot();
-    j["live_spot_count"] = static_cast<int>(sd->spots.size());
+  if (currentSpotSnapshot_) {
+    j["live_spot_count"] = static_cast<int>(currentSpotSnapshot_->spots.size());
   }
-  if (dxcStore_) {
-    auto dd = dxcStore_->snapshot();
-    j["dxc_spot_count"] = static_cast<int>(dd->spots.size());
-    j["dxc_connected"] = dd->connected;
+  if (currentDxcSnapshot_) {
+    j["dxc_spot_count"] = static_cast<int>(currentDxcSnapshot_->spots.size());
+    j["dxc_connected"] = currentDxcSnapshot_->connected;
   }
 
   // Tooltip
@@ -1986,239 +1737,12 @@ void MapWidget::onSatTrackReady(const std::vector<GroundTrackPoint> &track) {
   satTrackDirty_ = true;
 }
 
-void MapWidget::renderGridOverlay(SDL_Renderer *renderer) {
-  if (!config_.showGrid)
-    return;
-
-  SDL_SetRenderDrawColor(renderer, 100, 100, 100, 128);
-  SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-
-  if (config_.gridType == "latlon") {
-    // Draw latitude lines every 15 degrees
-    for (int lat = -75; lat <= 75; lat += 15) {
-      std::vector<SDL_FPoint> points;
-      for (int lon = -180; lon <= 180; lon += 5) {
-        points.push_back(latLonToScreen(lat, lon));
-      }
-      for (size_t i = 1; i < points.size(); ++i) {
-        SDL_RenderDrawLineF(renderer, points[i - 1].x, points[i - 1].y,
-                            points[i].x, points[i].y);
-      }
-    }
-
-    // Draw longitude lines every 30 degrees
-    for (int lon = -180; lon < 180; lon += 30) {
-      std::vector<SDL_FPoint> points;
-      for (int lat = -85; lat <= 85; lat += 5) {
-        points.push_back(latLonToScreen(lat, lon));
-      }
-      for (size_t i = 1; i < points.size(); ++i) {
-        SDL_RenderDrawLineF(renderer, points[i - 1].x, points[i - 1].y,
-                            points[i].x, points[i].y);
-      }
-    }
-  } else if (config_.gridType == "maidenhead") {
-    // Draw Maidenhead grid (18 fields × 18 fields, each 20° lon × 10° lat)
-    for (int field_lon = 0; field_lon < 18; ++field_lon) {
-      double lon = -180.0 + field_lon * 20.0;
-      std::vector<SDL_FPoint> points;
-      for (int lat = -85; lat <= 85; lat += 5) {
-        points.push_back(latLonToScreen(lat, lon));
-      }
-      for (size_t i = 1; i < points.size(); ++i) {
-        SDL_RenderDrawLineF(renderer, points[i - 1].x, points[i - 1].y,
-                            points[i].x, points[i].y);
-      }
-    }
-
-    for (int field_lat = 0; field_lat < 18; ++field_lat) {
-      double lat = -90.0 + field_lat * 10.0;
-      if (lat < -85 || lat > 85)
-        continue;
-      std::vector<SDL_FPoint> points;
-      for (int lon = -180; lon <= 180; lon += 5) {
-        points.push_back(latLonToScreen(lat, lon));
-      }
-      for (size_t i = 1; i < points.size(); ++i) {
-        SDL_RenderDrawLineF(renderer, points[i - 1].x, points[i - 1].y,
-                            points[i].x, points[i].y);
-      }
-    }
+void MapWidget::onMapImageReady(bool night, std::string &&data) {
+  std::lock_guard<std::mutex> lock(mapDataMutex_);
+  if (night) {
+    pendingNightMapData_ = std::move(data);
+  } else {
+    pendingMapData_ = std::move(data);
   }
 }
 
-void MapWidget::renderAuroraOverlay(SDL_Renderer *renderer) {
-  if (!auroraStore_)
-    return;
-
-  // For now, we'll fetch the JSON data directly from NOAA
-  // In a production implementation, this should be cached/shared with
-  // NOAAProvider
-  static std::string cachedAuroraData;
-  static uint32_t lastFetchTime = 0;
-  uint32_t now = SDL_GetTicks();
-
-  // Fetch every 30 minutes
-  if (cachedAuroraData.empty() || (now - lastFetchTime) > 1800000) {
-    // For now, skip the fetch and just return
-    // TODO: Share the Aurora JSON data from NOAAProvider
-    return;
-  }
-
-  // Parse the JSON and render green glows
-  // Format: "coordinates":[[lon,lat,val],...]
-  size_t coords_pos = cachedAuroraData.find("\"coordinates\"");
-  if (coords_pos == std::string::npos)
-    return;
-
-  SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-
-  size_t p = coords_pos;
-  while ((p = cachedAuroraData.find('[', p)) != std::string::npos) {
-    int lon, lat, val;
-    if (sscanf(cachedAuroraData.c_str() + p, "[%d,%d,%d]", &lon, &lat, &val) ==
-            3 ||
-        sscanf(cachedAuroraData.c_str() + p, "[%d, %d, %d]", &lon, &lat,
-               &val) == 3) {
-      if (val > 0) {
-        // Convert lon (0-359) to -180 to 180
-        double longitude = lon;
-        if (longitude >= 180)
-          longitude -= 360;
-
-        // Map to screen coordinates
-        SDL_FPoint screenPos = latLonToScreen(lat, longitude);
-
-        // Calculate alpha based on value (0-100)
-        Uint8 alpha = static_cast<Uint8>((val * 255) / 100);
-        if (alpha > 255)
-          alpha = 255;
-
-        // Draw green glow
-        SDL_SetRenderDrawColor(renderer, 0, 255, 0, alpha);
-
-        // Draw a small filled circle for the glow
-        int radius = 3;
-        for (int dy = -radius; dy <= radius; dy++) {
-          for (int dx = -radius; dx <= radius; dx++) {
-            if (dx * dx + dy * dy <= radius * radius) {
-              SDL_RenderDrawPoint(renderer, static_cast<int>(screenPos.x) + dx,
-                                  static_cast<int>(screenPos.y) + dy);
-            }
-          }
-        }
-      }
-    }
-    p++;
-  }
-}
-
-void MapWidget::renderProjectionSelect(SDL_Renderer *renderer) {
-  // Show "Map View ▼" to indicate it opens a menu
-  std::string label = "Map View \xE2\x96\xBC"; // ▼ in UTF-8
-
-  // Position at top-left of map (within mapRect_)
-  projRect_ = {mapRect_.x + 4, mapRect_.y + 4, 100, 22};
-
-  // Draw semi-transparent background
-  SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-  SDL_SetRenderDrawColor(renderer, 0, 0, 0, 180);
-  SDL_RenderFillRect(renderer, &projRect_);
-
-  // Border
-  SDL_SetRenderDrawColor(renderer, 150, 150, 150, 255);
-  SDL_RenderDrawRect(renderer, &projRect_);
-
-  // Text
-  fontMgr_.drawText(renderer, label, projRect_.x + projRect_.w / 2,
-                    projRect_.y + projRect_.h / 2, {200, 200, 200, 255}, 10,
-                    true, true);
-}
-
-void MapWidget::renderRssButton(SDL_Renderer *renderer) {
-  // Draw "RSS" toggle button at top-right of the map area, symmetric with the
-  // "Map View ▼" button at top-left. Positioned here so it is never covered
-  // by the RSSBanner, which is a separate widget rendered after MapWidget in
-  // the main loop and occupies the bottom strip of the screen.
-  // Green border/text = enabled; gray = disabled.
-  rssRect_ = {mapRect_.x + mapRect_.w - 48, mapRect_.y + 4, 44, 22};
-
-  SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-  SDL_SetRenderDrawColor(renderer, 0, 0, 0, 160);
-  SDL_RenderFillRect(renderer, &rssRect_);
-
-  SDL_Color col = config_.rssEnabled ? SDL_Color{80, 220, 80, 255}
-                                     : SDL_Color{90, 90, 90, 255};
-  SDL_SetRenderDrawColor(renderer, col.r, col.g, col.b, col.a);
-  SDL_RenderDrawRect(renderer, &rssRect_);
-
-  fontMgr_.drawText(renderer, "RSS", rssRect_.x + rssRect_.w / 2,
-                    rssRect_.y + rssRect_.h / 2, col, 10, false, true);
-}
-
-void MapWidget::renderOverlayInfo(SDL_Renderer *renderer) {
-  if (config_.propOverlay == PropOverlayType::None &&
-      config_.weatherOverlay == WeatherOverlayType::None)
-    return;
-
-  std::string text;
-  if (config_.propOverlay == PropOverlayType::Muf) {
-    text = "MUF Overlay (RT)";
-  } else if (config_.propOverlay == PropOverlayType::Voacap) {
-    text = fmt::format("VOACAP ({} / {} / {}W)", config_.propBand,
-                       config_.propMode, config_.propPower);
-  } else if (config_.propOverlay == PropOverlayType::Reliability) {
-    text = fmt::format("Reliability ({} / {} / {}W)", config_.propBand,
-                       config_.propMode, config_.propPower);
-  } else if (config_.propOverlay == PropOverlayType::Toa) {
-    text = "TOA Overlay";
-  }
-
-  if (config_.weatherOverlay == WeatherOverlayType::Clouds) {
-    if (!text.empty())
-      text += " + ";
-    text += "Clouds";
-  } else if (config_.weatherOverlay == WeatherOverlayType::WxMb) {
-    if (!text.empty())
-      text += " + ";
-    text += "WX/Pressure";
-  }
-
-  if (text.empty())
-    return;
-
-  int ptSize = 14;
-  int textW = fontMgr_.getLogicalWidth(text, ptSize, true);
-  int textH = 20; // Approx for 14pt (simplified)
-  int padX = 12;
-  int padY = 4;
-  int boxW = textW + padX * 2;
-  int boxH = textH + padY * 2;
-
-  int cx = mapRect_.x + mapRect_.w / 2;
-  int cy = mapRect_.y + 20; // Top margin
-
-  SDL_Rect box = {cx - boxW / 2, cy - boxH / 2, boxW, boxH};
-
-  // Box
-  SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-  SDL_SetRenderDrawColor(renderer, 20, 20, 20, 180); // Dark semi-transparent
-  SDL_RenderFillRect(renderer, &box);
-  SDL_SetRenderDrawColor(renderer, 100, 100, 100, 255); // Border
-  SDL_RenderDrawRect(renderer, &box);
-
-  // Text
-  fontMgr_.drawText(renderer, text, cx, cy, {255, 255, 255, 255}, ptSize, true,
-                    true);
-}
-
-// Modal interface implementation
-bool MapWidget::isModalActive() const {
-  return mapViewMenu_ && mapViewMenu_->isVisible();
-}
-
-void MapWidget::renderModal(SDL_Renderer *renderer) {
-  if (mapViewMenu_ && mapViewMenu_->isVisible()) {
-    mapViewMenu_->render(renderer);
-  }
-}

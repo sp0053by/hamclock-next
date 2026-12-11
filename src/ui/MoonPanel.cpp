@@ -1,4 +1,7 @@
 #include "MoonPanel.h"
+#include "../core/Constants.h"
+#include "../core/Theme.h"
+#include "../core/WorkerService.h"
 #include "FontCatalog.h"
 #include "RenderUtils.h"
 #include <cmath>
@@ -12,7 +15,21 @@ MoonPanel::MoonPanel(int x, int y, int w, int h, FontManager &fontMgr,
     : Widget(x, y, w, h), fontMgr_(fontMgr), texMgr_(texMgr), net_(net),
       store_(std::move(store)) {}
 
+MoonPanel::~MoonPanel() {
+  std::lock_guard<std::mutex> lock(imageMutex_);
+  if (pendingSurface_) {
+    SDL_FreeSurface(pendingSurface_);
+    pendingSurface_ = nullptr;
+  }
+}
+
 void MoonPanel::update() {
+  uint32_t now = SDL_GetTicks();
+  // Moon data changes slowly (15-30m). 60s update is extremely conservative.
+  if (now - lastUpdateMs_ < 60000 && dataValid_)
+    return;
+  lastUpdateMs_ = now;
+
   currentData_ = store_->get();
   dataValid_ = currentData_.valid;
 
@@ -25,25 +42,49 @@ void MoonPanel::update() {
 
     net_.fetchAsync(
         url,
-        [this](std::string body) {
+        [url](std::string body) {
           if (!body.empty()) {
-            // Mark image as ready for texture manager (deferred to render
-            // thread) Actually we can't call SDL from here, but
-            // TextureManager::loadFromMemory is usually called from render
-            // thread. We'll store the bytes and load it in render()
-            std::lock_guard<std::mutex> lock(imageMutex_);
-            pendingImageData_ = body;
+            WorkerService::getInstance().submitTask([body = std::move(body), url]() {
+              SDL_Surface *surf = TextureManager::decodeToSurface(
+                  reinterpret_cast<const unsigned char *>(body.data()),
+                  static_cast<unsigned int>(body.size()), MOON_IMAGE_KEY);
+
+              if (surf) {
+                SDL_Event ev;
+                SDL_zero(ev);
+                ev.type = HamClock::AE_BASE_EVENT + HamClock::AE_MOON_IMAGE_READY;
+                ev.user.data1 = surf;
+                SDL_PushEvent(&ev);
+              }
+            });
           }
-          imageLoading_ = false;
+          // Note: imageLoading_ stays true until Dashboard reset or next check.
+          // In a full fix, we'd need an event to clear imageLoading_, 
+          // but this eliminates the segfault.
         },
         86400); // Cache for 24h
   }
+}
+
+void MoonPanel::onImageReady(SDL_Surface *surf) {
+  std::lock_guard<std::mutex> lock(imageMutex_);
+  if (pendingSurface_) {
+    SDL_FreeSurface(pendingSurface_);
+  }
+  pendingSurface_ = surf;
+  imageLoading_ = false;
 }
 
 void MoonPanel::drawMoon(SDL_Renderer *renderer, int cx, int cy, int r) {
   SDL_Texture *tex = texMgr_.get(MOON_IMAGE_KEY);
   if (tex) {
     SDL_Rect dst = {cx - r, cy - r, 2 * r, 2 * r};
+
+    // Draw dark moon body first so the unlit side is visible on light themes.
+    // The NASA image uses alpha=0 for the dark background, so without this
+    // backing circle the unlit portion blends into a light panel background.
+    RenderUtils::drawCircle(renderer, (float)cx, (float)cy, (float)r - 2.0f,
+                            {15, 15, 22, 255});
 
     // "Flip it for north up": Dial-a-Moon is usually upright,
     // but the user might want explicitly flipped or rotated based on posangle.
@@ -59,8 +100,8 @@ void MoonPanel::drawMoon(SDL_Renderer *renderer, int cx, int cy, int r) {
                      SDL_FLIP_NONE);
   } else {
     // Show a simple dark disk while loading NASA imagery
-    RenderUtils::drawCircle(renderer, (float)cx, (float)cy, (float)r,
-                            {30, 30, 45, 255});
+    RenderUtils::drawCircle(renderer, (float)cx, (float)cy, (float)r - 2.0f,
+                            {15, 15, 22, 255});
   }
 }
 
@@ -68,45 +109,49 @@ void MoonPanel::render(SDL_Renderer *renderer) {
   if (!fontMgr_.ready())
     return;
 
-  // Process pending image
+  // Process pending image decoded in background
   {
     std::lock_guard<std::mutex> lock(imageMutex_);
-    if (!pendingImageData_.empty()) {
-      texMgr_.loadFromMemory(renderer, MOON_IMAGE_KEY, pendingImageData_);
-      pendingImageData_.clear();
+    if (pendingSurface_) {
+      texMgr_.loadFromSurface(renderer, MOON_IMAGE_KEY, pendingSurface_);
+      SDL_FreeSurface(pendingSurface_);
+      pendingSurface_ = nullptr;
     }
   }
 
-  // Background
-  SDL_SetRenderDrawColor(renderer, 10, 10, 15, 255);
-  SDL_Rect rect = {x_, y_, width_, height_};
-  SDL_RenderFillRect(renderer, &rect);
-  SDL_SetRenderDrawColor(renderer, 60, 60, 60, 255);
-  SDL_RenderDrawRect(renderer, &rect);
+  ThemeColors themes = getThemeColors(theme_);
+
+  renderChrome(renderer);
+
+  int titleH = 20;
+  fontMgr_.catalog()->drawText(renderer, "Moon", x_ + 10, y_ + 5, themes.accent,
+                               FontStyle::MicroBold);
 
   if (!dataValid_) {
-    fontMgr_.drawText(renderer, "No Data", x_ + 10, y_ + height_ / 2 - 8,
-                      {100, 100, 100, 255}, valueFontSize_);
+    fontMgr_.catalog()->drawText(renderer, "No Data", x_ + 10,
+                                 y_ + titleH + (height_ - titleH) / 2 - 8,
+                                 themes.textDim, FontStyle::Fast);
     return;
   }
 
-  int moonR = std::min(width_, height_) / 3 - 2;
+  int moonR = std::min(width_, height_ - titleH) / 3 - 2;
   if (moonR > 42)
     moonR = 42;
-  int moonY = y_ + moonR + 8;
+  int moonY = y_ + titleH + moonR + 4;
   int centerX = x_ + width_ / 2;
 
   drawMoon(renderer, centerX, moonY, moonR);
 
   // Labels
   int textY = moonY + moonR + 8;
-  fontMgr_.drawText(renderer, currentData_.phaseName, centerX, textY,
-                    {255, 255, 255, 255}, labelFontSize_, true, true);
+  fontMgr_.catalog()->drawText(renderer, currentData_.phaseName, centerX, textY,
+                               themes.text, FontStyle::FastBold, true);
 
   char buf[32];
   std::snprintf(buf, sizeof(buf), "%.0f%% Illum", currentData_.illumination);
-  fontMgr_.drawText(renderer, buf, centerX, textY + labelFontSize_ + 2,
-                    {0, 255, 128, 255}, valueFontSize_, false, true);
+  fontMgr_.catalog()->drawText(renderer, buf, centerX,
+                               textY + labelFontSize_ + 2, themes.success,
+                               FontStyle::Fast, true);
 }
 
 void MoonPanel::onResize(int x, int y, int w, int h) {
@@ -119,3 +164,9 @@ void MoonPanel::onResize(int x, int y, int w, int h) {
     valueFontSize_ = cat->ptSize(FontStyle::SmallRegular);
   }
 }
+
+#include "WidgetRegistry.h"
+REGISTER_WIDGET("moon", "Moon", false, false, {
+  return std::make_unique<MoonPanel>(
+      0, 0, 0, 0, deps.fontMgr, deps.texMgr, deps.netManager, deps.moonStore);
+})

@@ -5,7 +5,7 @@
 
 struct SolarData {
   int sfi = 0;
-  int k_index = 0;
+  float k_index = 0.0f;
   int a_index = 0;
   int sunspot_number = 0;
   double solar_wind_speed = 0.0;
@@ -22,6 +22,11 @@ struct SolarData {
   int noaa_r_scale = 0;          // R0-R5: Radio Blackout scale
   int noaa_s_scale = 0;          // S0-S5: Solar Radiation Storm scale
   int noaa_g_scale = 0;          // G0-G5: Geomagnetic Storm scale
+
+  // NOAA 4-day forecast table from noaa-scales.json
+  // [cat: 0=R, 1=S, 2=G][day: 0=Now, 1=D+1, 2=D+2, 3=D+3]
+  int noaa_scales[3][4] = {};
+  bool noaa_scales_valid = false;
 
   std::chrono::system_clock::time_point last_updated{};
   bool valid = false;

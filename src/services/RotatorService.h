@@ -5,7 +5,9 @@
 #include "../core/OrbitPredictor.h"
 #include "../core/RotatorData.h"
 #include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -52,10 +54,13 @@ private:
 
   std::atomic<bool> running_{false};
   std::thread pollThread_;
+  std::mutex stopMutex_;
+  std::condition_variable stopCv_;
 
   // Auto-tracking state
   mutable std::mutex trackMutex_;
   bool autoTracking_ = false;
+  bool flipActive_ = false; // Upover mode: active when el > 85° near zenith
   const Satellite *currentSat_ = nullptr;
   OrbitPredictor
       predictor_; // Legacy: keeping for now to avoid breaking existing code

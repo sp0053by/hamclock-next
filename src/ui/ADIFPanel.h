@@ -17,9 +17,11 @@ public:
   void onResize(int x, int y, int w, int h) override;
   bool onMouseWheel(int delta) override;
   void onMouseMove(int mx, int my) override;
-  bool onMouseUp(int mx, int my, Uint16 mod) override;
+  bool onMouseUp(int mx, int my, Uint16 mod, int clicks) override;
 
   std::string getName() const override { return "ADIFLog"; }
+  const char *typeId() const override { return "adif"; }
+  std::string getDisplayName() const override { return "ADIF Log"; }
 
 private:
   void renderStatsView(SDL_Renderer *renderer);

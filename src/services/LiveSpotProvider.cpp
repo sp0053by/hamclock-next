@@ -1,7 +1,9 @@
 #include "LiveSpotProvider.h"
 #include "../core/HamClockState.h"
+#include "../core/PrefixManager.h"
 #include "../core/Logger.h"
 #include "../core/StringUtils.h"
+#include <SDL.h>
 
 #include <cctype>
 #include <chrono>
@@ -60,7 +62,7 @@ void parsePSKReporter(const std::string &body, LiveSpotData &data,
           // Store in generic fields (SpotRecord uses receiverGrid for location)
           data.spots.push_back({freqKhz, grid, call});
           if (data.spots.size() >= 500) {
-            LOG_W("LiveSpot", "Too many spots in response, capped at 500");
+            LOG_D("LiveSpot", "Too many spots in response, capped at 500");
             break;
           }
         }
@@ -79,12 +81,14 @@ void parsePSKReporter(const std::string &body, LiveSpotData &data,
 LiveSpotProvider::LiveSpotProvider(NetworkManager &net,
                                    std::shared_ptr<LiveSpotDataStore> store,
                                    const AppConfig &config,
+                                   PrefixManager &pm,
                                    HamClockState *state,
                                    std::shared_ptr<DXClusterDataStore> dxStore)
-    : net_(net), store_(std::move(store)), dxStore_(std::move(dxStore)),
+    : net_(net), pm_(pm), store_(std::move(store)), dxStore_(std::move(dxStore)),
       config_(config), state_(state) {}
 
 void LiveSpotProvider::fetch() {
+  lastFetchMs_ = SDL_GetTicks();
   switch (config_.liveSpotSource) {
   case LiveSpotSource::WSPR:
     fetchWSPR();
@@ -100,14 +104,29 @@ void LiveSpotProvider::fetch() {
 
 void LiveSpotProvider::fetchPSK() {
   std::string target;
-  if (config_.liveSpotsUseCall) {
-    target = config_.callsign;
-  } else {
-    if (config_.grid.size() < 4) {
-      LOG_W("LiveSpot", "Grid too short for PSK query: {}", config_.grid);
+  std::string param;
+
+  if (config_.liveSpotsOfDe) {
+    // "of DE": I am the sender. Always identify by callsign.
+    if (config_.callsign.empty()) {
+      LOG_W("LiveSpot", "No callsign configured for 'of DE' query, skipping");
       return;
     }
-    target = config_.grid.substr(0, 4);
+    target = config_.callsign;
+    param = "senderCallsign=";
+  } else {
+    // "by DE": I am the receiver. Filter by callsign or grid.
+    if (config_.liveSpotsUseCall) {
+      target = config_.callsign;
+      param = "receiverCallsign=";
+    } else {
+      if (config_.grid.size() < 4) {
+        LOG_W("LiveSpot", "Grid too short for PSK query: {}", config_.grid);
+        return;
+      }
+      target = config_.grid.substr(0, 4);
+      param = "receiverLocator=";
+    }
   }
 
   if (target.empty()) {
@@ -120,21 +139,20 @@ void LiveSpotProvider::fetchPSK() {
   int64_t quantizedNow = (static_cast<int64_t>(now) / 300) * 300;
   int64_t windowStart = quantizedNow - (config_.liveSpotsMaxAge * 60);
 
-  std::string param;
-  if (config_.liveSpotsOfDe) {
-    // We are sender: Who heard ME?
-    param = config_.liveSpotsUseCall ? "senderCallsign=" : "senderLocator=";
-  } else {
-    // We are receiver: Who did I hear? (or who did people in my grid hear)
-    param = config_.liveSpotsUseCall ? "receiverCallsign=" : "receiverLocator=";
+  std::string baseUrl = "https://retrieve.pskreporter.info";
+  if (!config_.pskrProxyUrl.empty()) {
+    baseUrl = config_.pskrProxyUrl;
+    // Remove trailing slash if present
+    if (baseUrl.back() == '/')
+      baseUrl.pop_back();
   }
 
-  std::string url = fmt::format("https://retrieve.pskreporter.info/"
-                                "query?{}{}&flowStartSeconds={}&rronly=1",
-                                param, target, windowStart);
+  std::string url = fmt::format("{}/query?{}{}&flowStartSeconds={}&rronly=1",
+                                baseUrl, param, target, windowStart);
 
   LOG_I("LiveSpot", "Fetching PSK {}", url);
   if (state_) {
+    std::lock_guard<std::mutex> lk(state_->servicesMutex);
     state_->services["LiveSpot"].lastError = "Fetching...";
   }
 
@@ -154,6 +172,7 @@ void LiveSpotProvider::fetchPSK() {
         if (!body.empty()) {
           parsePSKReporter(body, data, ofDe);
           if (state) {
+            std::lock_guard<std::mutex> lk(state->servicesMutex);
             auto &s = state->services["LiveSpot"];
             s.ok = true;
             s.lastSuccess = std::chrono::system_clock::now();
@@ -162,6 +181,7 @@ void LiveSpotProvider::fetchPSK() {
         } else {
           LOG_W("LiveSpot", "Empty response from PSK Reporter");
           if (state) {
+            std::lock_guard<std::mutex> lk(state->servicesMutex);
             auto &s = state->services["LiveSpot"];
             s.ok = false;
             s.lastError = "Empty response";
@@ -172,7 +192,7 @@ void LiveSpotProvider::fetchPSK() {
         data.valid = true;
         store->set(data);
       },
-      300); // 5 minute cache age
+      600); // 10 minute cache age
 }
 
 // Parse one field from a ClickHouse FORMAT CSV line.
@@ -214,7 +234,14 @@ void LiveSpotProvider::fetchWSPR() {
   std::string grid4 =
       config_.grid.size() >= 4 ? config_.grid.substr(0, 4) : std::string{};
 
-  if (config_.liveSpotsUseCall) {
+  if (config_.liveSpotsOfDe) {
+    // "of DE": I am the transmitter. Always identify by callsign.
+    if (config_.callsign.empty()) {
+      LOG_W("LiveSpot", "No callsign configured for WSPR 'of DE' query, skipping");
+      return;
+    }
+    target = config_.callsign;
+  } else if (config_.liveSpotsUseCall) {
     target = config_.callsign;
     if (target.empty()) {
       LOG_W("LiveSpot", "No callsign configured for WSPR query");
@@ -230,7 +257,7 @@ void LiveSpotProvider::fetchWSPR() {
 
   // Band IDs used by db1.wspr.live (MHz integer, matching kBands order)
   static const int wsprBandIds[kNumBands] = {1,  3,  5,  7,  10, 14,
-                                              18, 21, 24, 28, 50, 144};
+                                             18, 21, 24, 28, 50, 144};
   std::string bandList;
   for (int i = 0; i < kNumBands; ++i) {
     if (config_.liveSpotsBands & (1u << i)) {
@@ -250,7 +277,7 @@ void LiveSpotProvider::fetchWSPR() {
   const char *otherRole = config_.liveSpotsOfDe ? "rx" : "tx";
 
   std::string condition;
-  if (config_.liveSpotsUseCall) {
+  if (config_.liveSpotsOfDe || config_.liveSpotsUseCall) {
     condition = fmt::format("{}_sign = '{}'", myRole, target);
   } else {
     condition = fmt::format("{}_loc LIKE '{}%'", myRole, target);
@@ -284,8 +311,10 @@ void LiveSpotProvider::fetchWSPR() {
   std::string url = "http://db1.wspr.live/?query=" + encoded;
   LOG_I("LiveSpot", "Fetching WSPR via db1.wspr.live");
 
-  if (state_)
+  if (state_) {
+    std::lock_guard<std::mutex> lk(state_->servicesMutex);
     state_->services["LiveSpot"].lastError = "Fetching...";
+  }
 
   auto store = store_;
   auto myGrid4 = grid4;
@@ -300,10 +329,12 @@ void LiveSpotProvider::fetchWSPR() {
         data.windowMinutes = maxAge;
 
         if (body.empty()) {
-          LOG_W("LiveSpot", "Empty response from db1.wspr.live");
+          LOG_I("LiveSpot", "No spots found for query (0 bytes from db1.wspr.live)");
           if (state) {
-            state->services["LiveSpot"].ok = false;
-            state->services["LiveSpot"].lastError = "Empty response";
+            std::lock_guard<std::mutex> lk(state->servicesMutex);
+            state->services["LiveSpot"].ok = true;
+            state->services["LiveSpot"].lastSuccess = std::chrono::system_clock::now();
+            state->services["LiveSpot"].lastError = "";
           }
           data.lastUpdated = std::chrono::system_clock::now();
           data.valid = true;
@@ -345,6 +376,7 @@ void LiveSpotProvider::fetchWSPR() {
         }
 
         if (state) {
+          std::lock_guard<std::mutex> lk(state->servicesMutex);
           state->services["LiveSpot"].ok = true;
           state->services["LiveSpot"].lastSuccess =
               std::chrono::system_clock::now();
@@ -375,9 +407,18 @@ void LiveSpotProvider::fetchRBN() {
 
   const std::string &myCall = config_.callsign;
   std::string myGrid4 =
-      config_.grid.size() >= 4 ? config_.grid.substr(0, 4) : config_.grid;
+      config_.grid.size() >= 4 ? config_.grid.substr(0, 4) : std::string{};
   bool ofDe = config_.liveSpotsOfDe;
   bool useCall = config_.liveSpotsUseCall;
+
+  if (useCall && myCall.empty()) {
+    LOG_W("LiveSpot", "No callsign configured for RBN callsign filter, skipping");
+    return;
+  }
+  if (!useCall && myGrid4.empty()) {
+    LOG_W("LiveSpot", "Grid too short for RBN filter: {}", config_.grid);
+    return;
+  }
 
   auto snapshot = dxStore_->snapshot();
   LiveSpotData data;
@@ -409,8 +450,30 @@ void LiveSpotProvider::fetchRBN() {
                  spot.rxGrid.substr(0, 4) == myGrid4);
     }
 
-    if (!match)
+    if (!match && !useCall) {
+      // RBN Grid Fallback: If precise grid match fails, check if the station and the
+      // user are in the same country (DXCC), given that RBN relies on prefix-level grids.
+      int myDxcc = pm_.findDXCC(myCall);
+      int spotDxcc = pm_.findDXCC(ofDe ? spot.txCall : spot.rxCall);
+      if (myDxcc > 0 && spotDxcc > 0 && myDxcc == spotDxcc) {
+        match = true;
+      }
+    }
+
+    if (!match) {
+      // Diagnostic logging only for relevant role's missing grid
+      if (!useCall) {
+        const std::string &g = ofDe ? spot.txGrid : spot.rxGrid;
+        if (g.empty()) {
+          LOG_D("LiveSpot", "Rejected RBN spot ({} -> {}): {} grid empty", 
+                spot.txCall, spot.rxCall, ofDe ? "tx" : "rx");
+        } else if (g.substr(0, 4) != myGrid4) {
+          // Too many results for D level, but useful for debugging
+          // LOG_V("LiveSpot", "Grid mismatch: {} vs {}", g.substr(0, 4), myGrid4);
+        }
+      }
       continue;
+    }
 
     int idx = freqToBandIndex(spot.freqKhz);
     if (idx >= 0) {
@@ -427,13 +490,14 @@ void LiveSpotProvider::fetchRBN() {
   }
 
   if (state_) {
+    std::lock_guard<std::mutex> lk(state_->servicesMutex);
     state_->services["LiveSpot"].ok = true;
-    state_->services["LiveSpot"].lastSuccess =
-        std::chrono::system_clock::now();
+    state_->services["LiveSpot"].lastSuccess = std::chrono::system_clock::now();
     state_->services["LiveSpot"].lastError = "";
   }
 
-  LOG_I("LiveSpot", "Aggregated {} RBN spots from DX store (ofDe={}, useCall={})",
+  LOG_I("LiveSpot",
+        "Aggregated {} RBN spots from DX store (ofDe={}, useCall={})",
         data.spots.size(), ofDe, useCall);
   data.lastUpdated = std::chrono::system_clock::now();
   data.valid = true;

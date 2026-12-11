@@ -3,10 +3,10 @@
 #include "../core/HamClockState.h"
 #include "../core/Logger.h"
 #include "../core/PrefixManager.h"
+#include "../core/SoundManager.h"
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#define close closesocket
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -18,8 +18,13 @@
 #include <cstring>
 
 RBNProvider::RBNProvider(std::shared_ptr<DXClusterDataStore> store,
-                         PrefixManager &pm, HamClockState *state)
-    : store_(store), pm_(pm), state_(state) {}
+                         PrefixManager &pm,
+                         std::shared_ptr<WatchlistStore> watchlist,
+                         std::shared_ptr<WatchlistHitStore> hits,
+                         std::shared_ptr<HeardMeStore> heardMe,
+                         HamClockState *state)
+    : store_(store), pm_(pm), watchlist_(watchlist), hits_(hits),
+      heardMe_(heardMe), state_(state) {}
 
 RBNProvider::~RBNProvider() { stop(); }
 
@@ -38,24 +43,33 @@ void RBNProvider::start(const AppConfig &config) {
 
 void RBNProvider::stop() {
   stopRequested_ = true;
+  stopCv_.notify_all();
   if (thread_.joinable())
     thread_.join();
   running_ = false;
 }
 
 void RBNProvider::run() {
-  std::string host =
-      config_.rbnHost.empty() ? DEFAULT_HOST : config_.rbnHost;
-  std::string login = config_.callsign; // RBN login = operator callsign
+  try {
+    std::string host =
+        config_.rbnHost.empty() ? DEFAULT_HOST : config_.rbnHost;
+    std::string login = config_.callsign; // RBN login = operator callsign
 
-  while (!stopRequested_) {
-    runTelnet(host, DEFAULT_PORT, login);
+    while (!stopRequested_) {
+      runTelnet(host, DEFAULT_PORT, login);
 
-    if (stopRequested_)
-      break;
+      if (stopRequested_)
+        break;
 
-    LOG_W("RBN", "Disconnected, retrying in 30s...");
-    std::this_thread::sleep_for(std::chrono::seconds(30));
+      LOG_W("RBN", "Disconnected, retrying in 30s...");
+      std::unique_lock<std::mutex> lk(stopMutex_);
+      stopCv_.wait_for(lk, std::chrono::seconds(30),
+                       [this] { return stopRequested_.load(); });
+    }
+  } catch (const std::exception &e) {
+    LOG_E("RBN", "Fatal exception in run(): {}", e.what());
+  } catch (...) {
+    LOG_E("RBN", "Fatal unknown exception in run()");
   }
   running_ = false;
 }
@@ -64,6 +78,7 @@ void RBNProvider::runTelnet(const std::string &host, int port,
                              const std::string &login) {
   LOG_I("RBN", "Connecting to {}:{}", host, port);
   if (state_) {
+    std::lock_guard<std::mutex> lk(state_->servicesMutex);
     auto &s = state_->services["RBN"];
     s.ok = false;
     s.lastError = "Connecting...";
@@ -72,17 +87,29 @@ void RBNProvider::runTelnet(const std::string &host, int port,
   int sock = socket(AF_INET, SOCK_STREAM, 0);
   if (sock < 0) {
     LOG_E("RBN", "Failed to create socket");
-    if (state_)
+    if (state_) {
+      std::lock_guard<std::mutex> lk(state_->servicesMutex);
       state_->services["RBN"].lastError = "Socket error";
+    }
     return;
   }
+
+  int keepalive = 1;
+  setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, (const char *)&keepalive,
+             sizeof(keepalive));
 
   struct hostent *he = gethostbyname(host.c_str());
   if (!he) {
     LOG_E("RBN", "Could not resolve {}", host);
-    if (state_)
+    if (state_) {
+      std::lock_guard<std::mutex> lk(state_->servicesMutex);
       state_->services["RBN"].lastError = "DNS failed";
-    close(sock);
+    }
+#ifdef _WIN32
+    closesocket(sock);
+#else
+    ::close(sock);
+#endif
     return;
   }
 
@@ -97,9 +124,15 @@ void RBNProvider::runTelnet(const std::string &host, int port,
 #else
     LOG_E("RBN", "Connect to {} failed: {}", host, std::strerror(errno));
 #endif
-    if (state_)
+    if (state_) {
+      std::lock_guard<std::mutex> lk(state_->servicesMutex);
       state_->services["RBN"].lastError = "Connect failed";
-    close(sock);
+    }
+#ifdef _WIN32
+    closesocket(sock);
+#else
+    ::close(sock);
+#endif
     return;
   }
 
@@ -112,6 +145,7 @@ void RBNProvider::runTelnet(const std::string &host, int port,
 
   LOG_I("RBN", "Connected to {}", host);
   if (state_) {
+    std::lock_guard<std::mutex> lk(state_->servicesMutex);
     state_->services["RBN"].lastError = "Connected";
   }
 
@@ -124,6 +158,8 @@ void RBNProvider::runTelnet(const std::string &host, int port,
   std::string buffer;
   bool loggedIn = login.empty();
   auto lastHeartbeat = std::chrono::system_clock::now();
+  auto lastPrune = std::chrono::system_clock::now();
+  auto lastDataReceived = std::chrono::system_clock::now();
 
   while (!stopRequested_) {
 #ifdef _WIN32
@@ -146,6 +182,7 @@ void RBNProvider::runTelnet(const std::string &host, int port,
       if (n <= 0) {
         LOG_W("RBN", "Connection lost");
         if (state_) {
+          std::lock_guard<std::mutex> lk(state_->servicesMutex);
           state_->services["RBN"].ok = false;
           state_->services["RBN"].lastError = "Connection lost";
         }
@@ -153,6 +190,7 @@ void RBNProvider::runTelnet(const std::string &host, int port,
       }
 
       tmp[n] = '\0';
+      lastDataReceived = std::chrono::system_clock::now();
       buffer.append(tmp, n);
 
       size_t pos;
@@ -171,12 +209,38 @@ void RBNProvider::runTelnet(const std::string &host, int port,
                 line.find("DX de ") != std::string::npos) {
               loggedIn = true;
               if (state_) {
+                std::lock_guard<std::mutex> lk(state_->servicesMutex);
                 auto &s = state_->services["RBN"];
                 s.ok = true;
                 s.lastSuccess = std::chrono::system_clock::now();
                 s.lastError = "";
               }
               LOG_I("RBN", "Logged in as {}", login);
+
+              // Send RBN filter command based on current configuration.
+              // This is a "set dx filter" command that tells the server what spots to send.
+              std::string filterCmd;
+              if (config_.liveSpotsUseCall) {
+                // Filter by callsign: "set dx filter call [call]" or "set dx filter spotter [call]"
+                filterCmd = config_.liveSpotsOfDe ? "set dx filter call "
+                                                  : "set dx filter spotter ";
+                filterCmd += config_.callsign;
+              } else if (!config_.grid.empty()) {
+                // Filter by grid: "set dx filter dxgrid [grid]" or "set dx filter spottergrid [grid]"
+                // Grid filter usually accepts first 4 or 6 characters.
+                std::string grid4 = config_.grid.substr(0, 4);
+                filterCmd = config_.liveSpotsOfDe ? "set dx filter dxgrid "
+                                                  : "set dx filter spottergrid ";
+                filterCmd += grid4;
+              }
+
+              if (!filterCmd.empty()) {
+                filterCmd += "\r\n";
+                send(sock, filterCmd.c_str(), filterCmd.length(), 0);
+                LOG_I("RBN", "Sent filter: {} (UseCall={}, OfDe={})",
+                      filterCmd.substr(0, filterCmd.length() - 2),
+                      config_.liveSpotsUseCall, config_.liveSpotsOfDe);
+              }
             }
           }
         }
@@ -196,16 +260,59 @@ void RBNProvider::runTelnet(const std::string &host, int port,
         buffer.clear();
     }
 
-    // Heartbeat every 60 seconds
+    // Heartbeat & Maintenance checks
     auto now = std::chrono::system_clock::now();
+
+    // Periodic in-memory Prune (clears UI if stream is silent)
+    if (now - lastPrune > std::chrono::seconds(60)) {
+      if (store_) store_->pruneInMemory();
+      lastPrune = now;
+    }
+
+    // Watchdog (detects dead stream/VPN stall)
+    if (now - lastDataReceived > std::chrono::minutes(10)) {
+      LOG_W("RBN", "No data received for 10 minutes. Forcing reconnect.");
+      break;
+    }
+
     if (now - lastHeartbeat > std::chrono::seconds(60)) {
       send(sock, "\r\n", 2, 0);
       lastHeartbeat = now;
     }
   }
 
-  close(sock);
+#ifdef _WIN32
+  closesocket(sock);
+#else
+  ::close(sock);
+#endif
 }
+
+namespace {
+// Strips ANSI escape sequences and non-printable characters from RBN callsigns.
+// RBN telnet feeds frequently use ANSI colors for highlighting.
+std::string sanitizeCall(const char *raw) {
+  std::string clean;
+  bool inEscape = false;
+  for (const char *p = raw; *p; ++p) {
+    if (*p == '\x1B') {
+      inEscape = true;
+      continue;
+    }
+    if (inEscape) {
+      if (std::isalpha(static_cast<unsigned char>(*p)))
+        inEscape = false;
+      continue;
+    }
+    // Keep alphanumeric and common ham delimiters
+    if (std::isalnum(static_cast<unsigned char>(*p)) || *p == '/' || *p == '-' ||
+        *p == '@' || *p == '#') {
+      clean += static_cast<char>(std::toupper(static_cast<unsigned char>(*p)));
+    }
+  }
+  return clean;
+}
+} // namespace
 
 void RBNProvider::processLine(const std::string &line) {
   if (line.empty())
@@ -224,8 +331,8 @@ void RBNProvider::processLine(const std::string &line) {
   if (sscanf(dxde, "DX de %31[^ :]: %f %31s", rxCall, &freq, txCall) != 3)
     return;
 
-  spot.rxCall = rxCall;
-  spot.txCall = txCall;
+  spot.rxCall = sanitizeCall(rxCall);
+  spot.txCall = sanitizeCall(txCall);
   spot.freqKhz = freq;
   spot.spottedAt = std::chrono::system_clock::now();
 
@@ -241,9 +348,17 @@ void RBNProvider::processLine(const std::string &line) {
       tm->tm_min = mn;
       tm->tm_sec = 0;
       std::time_t spot_c = Astronomy::portable_timegm(tm);
-      if (spot_c > now_c)
+      
+      // Handle day wrap: sub 24h only if delta > 30 mins in the future.
+      if (spot_c > now_c + 1800)
         spot_c -= 86400;
-      spot.spottedAt = std::chrono::system_clock::from_time_t(spot_c);
+      
+      // HHMMZ has minute precision; force receipt time for current minute
+      // or tolerated future drift so they start aging immediately at 0s.
+      if (static_cast<long>(now_c - spot_c) < 60)
+        spot.spottedAt = now;
+      else
+        spot.spottedAt = std::chrono::system_clock::from_time_t(spot_c);
     }
   }
 
@@ -287,8 +402,17 @@ void RBNProvider::processLine(const std::string &line) {
     while (*p == ' ')
       p++;
     float snr = 0;
-    if (sscanf(p, "%f dB", &snr) == 1)
+    if (sscanf(p, "%f dB", &snr) == 1) {
       spot.snr = snr;
+      // Skip past SNR field to find WPM
+      const char *wpm_p = std::strstr(p, " dB");
+      if (wpm_p) {
+        wpm_p += 3;
+        int wpm = 0;
+        if (sscanf(wpm_p, "%d WPM", &wpm) == 1)
+          spot.wpm = wpm;
+      }
+    }
   }
 
   // Resolve coordinates from prefix database
@@ -296,14 +420,33 @@ void RBNProvider::processLine(const std::string &line) {
   if (pm_.findLocation(spot.txCall, ll)) {
     spot.txLat = ll.lat;
     spot.txLon = ll.lon;
+    spot.txGrid = Astronomy::latLonToGrid(ll.lat, ll.lon);
   }
   if (pm_.findLocation(spot.rxCall, ll)) {
     spot.rxLat = ll.lat;
     spot.rxLon = ll.lon;
+    spot.rxGrid = Astronomy::latLonToGrid(ll.lat, ll.lon);
   }
 
-  LOG_D("RBN", "Spot: {} on {:.1f} kHz {} {:.0f}dB", spot.txCall,
-        spot.freqKhz, spot.mode, spot.snr);
+  LOG_D("RBN", "Spot: {} on {:.1f} kHz {} {:.0f}dB {} WPM", spot.txCall,
+        spot.freqKhz, spot.mode, spot.snr, spot.wpm);
 
   store_->addSpot(spot);
+
+  // Heard Me check
+  if (heardMe_ && !config_.callsign.empty() && spot.txCall == config_.callsign) {
+    heardMe_->addSpot(spot);
+  }
+
+  // Watchlist check
+  if (watchlist_ && hits_ && watchlist_->contains(spot.txCall)) {
+    WatchlistHit hit;
+    hit.call = spot.txCall;
+    hit.freqKhz = spot.freqKhz;
+    hit.mode = spot.mode;
+    hit.source = "RBN";
+    hit.time = spot.spottedAt;
+    hits_->addHit(hit);
+    SoundManager::getInstance().speak("Watchlist: " + hit.call);
+  }
 }

@@ -1,6 +1,7 @@
 #include "DRAPPanel.h"
 #include "../core/StringUtils.h"
 #include "../core/Theme.h"
+#include "FontCatalog.h"
 #include <SDL.h>
 #include <cstdio>
 #include <mutex>
@@ -38,27 +39,19 @@ void DRAPPanel::render(SDL_Renderer *renderer) {
   }
 
   ThemeColors themes = getThemeColors(theme_);
+  auto *cat = fontMgr_.catalog();
 
-  // Background
-  SDL_SetRenderDrawBlendMode(
-      renderer, (theme_ == "glass") ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
-  SDL_SetRenderDrawColor(renderer, themes.bg.r, themes.bg.g, themes.bg.b,
-                         themes.bg.a);
-  SDL_Rect rect = {x_, y_, width_, height_};
-  SDL_RenderFillRect(renderer, &rect);
+  renderChrome(renderer);
 
-  // Draw pane border
-  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g,
-                         themes.border.b, themes.border.a);
-  SDL_RenderDrawRect(renderer, &rect);
-
+  int titleH = 20;
   // Title
-  fontMgr_.drawText(renderer, "DRAP Absorption", x_ + 5, y_ + 5, themes.accent,
-                    10);
+  cat->drawText(renderer, "DRAP", x_ + 10, y_ + 5, themes.accent,
+                FontStyle::MicroBold);
 
   if (!dataReady_) {
-    fontMgr_.drawText(renderer, "Loading...", x_ + width_ / 2, y_ + height_ / 2,
-                      {150, 150, 150, 255}, 12, false, true);
+    cat->drawText(renderer, "Loading DRAP...", x_ + width_ / 2,
+                  y_ + titleH + (height_ - titleH) / 2, themes.textDim,
+                  FontStyle::Fast, true);
     return;
   }
 
@@ -74,22 +67,31 @@ void DRAPPanel::render(SDL_Renderer *renderer) {
   // > 10 MHz: Red (poor)
   SDL_Color valueColor;
   if (freq < 5.0f) {
-    valueColor = {0, 255, 0, 255}; // Green
+    valueColor = themes.success; // Green
   } else if (freq < 10.0f) {
-    valueColor = {255, 255, 0, 255}; // Yellow
+    valueColor = themes.warning; // Yellow
   } else {
-    valueColor = {255, 50, 50, 255}; // Red
+    valueColor = themes.danger; // Red
   }
 
   // Display the value prominently
   char displayText[32];
   std::snprintf(displayText, sizeof(displayText), "%.1f MHz", freq);
 
-  int valueFontSize = std::max(16, height_ / 4);
-  fontMgr_.drawText(renderer, displayText, x_ + width_ / 2, y_ + height_ / 2,
-                    valueColor, valueFontSize, false, true);
+  cat->drawText(renderer, displayText, x_ + width_ / 2, y_ + height_ / 2,
+                valueColor, FontStyle::MediumBold, true, false, true);
 
   // Add description
-  fontMgr_.drawText(renderer, "Max Frequency", x_ + width_ / 2,
-                    y_ + height_ - 20, themes.textDim, 10, false, true);
+  cat->drawText(renderer, "Max Frequency", x_ + width_ / 2, y_ + height_ - 20,
+                themes.textDim, FontStyle::Micro, true);
 }
+
+void DRAPPanel::onResize(int x, int y, int w, int h) {
+  Widget::onResize(x, y, w, h);
+}
+
+#include "WidgetRegistry.h"
+REGISTER_WIDGET("drap", "DRAP", false, false, {
+  return std::make_unique<DRAPPanel>(
+      0, 0, 0, 0, deps.fontMgr, deps.texMgr, *deps.drapProvider);
+})

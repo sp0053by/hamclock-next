@@ -1,7 +1,9 @@
 #include "LiveSpotPanel.h"
+#include "WidgetRegistry.h"
 #include "../core/ConfigManager.h"
 #include "../core/MemoryMonitor.h"
 #include "../core/Theme.h"
+#include "FontCatalog.h"
 
 #include "../core/StringUtils.h"
 #include <cstring>
@@ -23,6 +25,11 @@ void LiveSpotPanel::update() {
     provider_.fetch();
   }
 
+  uint32_t ver = store_->getVersion();
+  if (ver == lastVer_)
+    return;
+  lastVer_ = ver;
+
   auto data = store_->snapshot();
 
   // Rebuild subtitle if grid changed or source changed
@@ -39,8 +46,13 @@ void LiveSpotPanel::update() {
     break;
   }
 
-  std::string grid = data->valid ? data->grid : "...";
-  std::string sub = "of " + grid + " - " + srcTag + " " +
+  std::string target;
+  if (config_.liveSpotsOfDe || config_.liveSpotsUseCall)
+    target = config_.callsign.empty() ? "?" : config_.callsign;
+  else
+    target = data->valid ? data->grid : "...";
+  std::string modePrefix = config_.liveSpotsOfDe ? "of " : "by ";
+  std::string sub = modePrefix + target + " - " + srcTag + " " +
                     std::to_string(config_.liveSpotsMaxAge) + " mins";
 
   if (sub != lastSubtitle_) {
@@ -83,43 +95,19 @@ void LiveSpotPanel::render(SDL_Renderer *renderer) {
   }
 
   ThemeColors themes = getThemeColors(theme_);
-  // Background
-  SDL_SetRenderDrawBlendMode(
-      renderer, (theme_ == "glass") ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
-  SDL_SetRenderDrawColor(renderer, themes.bg.r, themes.bg.g, themes.bg.b,
-                         themes.bg.a);
-  SDL_Rect bgRect = {x_, y_, width_, height_};
-  SDL_RenderFillRect(renderer, &bgRect);
+  renderChrome(renderer);
 
-  // Draw pane border
-  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g,
-                         themes.border.b, themes.border.a);
-  SDL_RenderDrawRect(renderer, &bgRect);
-
-  bool titleFontChanged = (titleFontSize_ != lastTitleFontSize_);
   bool cellFontChanged = (cellFontSize_ != lastCellFontSize_);
 
   SDL_Color white = themes.text;
-  SDL_Color cyan = themes.accent;
   SDL_Color blue = themes.textDim;
 
   int pad = 2;
-  int curY = y_ + pad;
-
-  // --- Title: "Live Spots" (centered, blue) ---
-  if (titleFontChanged || !titleTex_) {
-    if (titleTex_) {
-      MemoryMonitor::getInstance().destroyTexture(titleTex_);
-    }
-    titleTex_ = fontMgr_.renderText(renderer, "Live Spots", cyan,
-                                    titleFontSize_, &titleW_, &titleH_);
-    lastTitleFontSize_ = titleFontSize_;
-  }
-  if (titleTex_) {
-    SDL_Rect dst = {x_ + (width_ - titleW_) / 2, curY, titleW_, titleH_};
-    SDL_RenderCopy(renderer, titleTex_, nullptr, &dst);
-    curY += titleH_ + 1;
-  }
+  int titleH = 20;
+  // --- Title: "Live Spots" (standard style) ---
+  fontMgr_.catalog()->drawText(renderer, "Live Spots", x_ + 10, y_ + 5,
+                               themes.accent, FontStyle::MicroBold);
+  int curY = y_ + titleH + pad;
 
   // --- Subtitle: "of GRID - PSK 30 mins" (centered, blue) ---
   if (!lastSubtitle_.empty() && !subtitleTex_) {
@@ -133,7 +121,7 @@ void LiveSpotPanel::render(SDL_Renderer *renderer) {
     curY += subtitleH_ + 1;
   }
 
-  // --- Band count grid: 2 columns × 6 rows ---
+  // --- Band count grid ---
   // Reserve space for footer
   int footerH = cellFontSize_ + 4;
   int gridBottom = y_ + height_ - footerH - pad;
@@ -141,9 +129,12 @@ void LiveSpotPanel::render(SDL_Renderer *renderer) {
   if (gridH < 10)
     return;
 
-  int rows = kNumBands / 2;
+  // Determine layout: 1 column if double-height (SidePanel full height ~332)
+  bool isDoubleHeight = (height_ > 300);
+  int cols = isDoubleHeight ? 1 : 2;
+  int rows = kNumBands / cols;
   int cellH = gridH / rows;
-  int colW = (width_ - 2 * pad) / 2;
+  int colW = (width_ - 2 * pad) / cols;
   int gap = 1; // pixel gap between cells
 
   // Cache grid geometry for onMouseUp hit-testing
@@ -151,6 +142,8 @@ void LiveSpotPanel::render(SDL_Renderer *renderer) {
   gridBottom_ = gridBottom;
   gridCellH_ = cellH;
   gridColW_ = colW;
+  gridRows_ = rows;
+  gridCols_ = cols;
   gridPad_ = pad;
 
   if (cellFontChanged) {
@@ -168,7 +161,7 @@ void LiveSpotPanel::render(SDL_Renderer *renderer) {
   }
 
   for (int i = 0; i < kNumBands; ++i) {
-    int col = i / rows; // 0 = left, 1 = right
+    int col = i / rows;
     int row = i % rows;
     int cx = x_ + pad + col * colW;
     int cy = curY + row * cellH;
@@ -179,7 +172,7 @@ void LiveSpotPanel::render(SDL_Renderer *renderer) {
       SDL_SetRenderDrawColor(renderer, bd.color.r, bd.color.g, bd.color.b, 255);
     } else {
       // Dark background for unselected bands
-      SDL_SetRenderDrawColor(renderer, 25, 25, 30, 255);
+      SDL_SetRenderDrawColor(renderer, themes.bg.r, themes.bg.g, themes.bg.b, 255);
     }
     SDL_Rect cellRect = {cx + gap, cy + gap, colW - 2 * gap, cellH - 2 * gap};
     SDL_RenderFillRect(renderer, &cellRect);
@@ -243,8 +236,6 @@ void LiveSpotPanel::renderSetup(SDL_Renderer *renderer) {
 
   SDL_Color cyan = themes.accent;
   SDL_Color white = themes.text;
-  SDL_Color red = themes.danger;
-  SDL_Color green = themes.success;
 
   int y = y_ + 10;
   int cx = x_ + width_ / 2;
@@ -287,19 +278,19 @@ void LiveSpotPanel::renderSetup(SDL_Renderer *renderer) {
 
   // Mode: DE/DX
   SDL_Rect box = {lx, y, 16, 16};
-  SDL_SetRenderDrawColor(renderer, 50, 50, 60, 255);
+  SDL_SetRenderDrawColor(renderer, themes.rowStripe1.r, themes.rowStripe1.g, themes.rowStripe1.b, 255);
   SDL_RenderFillRect(renderer, &box);
-  SDL_SetRenderDrawColor(renderer, 100, 100, 120, 255);
+  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g, themes.border.b, 255);
   SDL_RenderDrawRect(renderer, &box);
   if (pendingOfDe_) {
-    SDL_SetRenderDrawColor(renderer, 0, 255, 0, 255);
+    SDL_SetRenderDrawColor(renderer, themes.success.r, themes.success.g, themes.success.b, 255);
     SDL_Rect inner = {lx + 3, y + 3, 10, 10};
     SDL_RenderFillRect(renderer, &inner);
   }
   modeCheckRect_ = {lx, y, width_ - 20, 16};
 
   t = fontMgr_.renderText(renderer, "Mode: DE (Map receivers hearing Me)",
-                          pendingOfDe_ ? white : white, cellFontSize_, &tw,
+                          white, cellFontSize_, &tw,
                           &th);
   // If not DE, it's DX
   if (!pendingOfDe_) {
@@ -314,40 +305,44 @@ void LiveSpotPanel::renderSetup(SDL_Renderer *renderer) {
   }
   y += 24;
 
-  // Filter: Call/Grid
-  box = {lx, y, 16, 16};
-  SDL_SetRenderDrawColor(renderer, 50, 50, 60, 255);
-  SDL_RenderFillRect(renderer, &box);
-  SDL_SetRenderDrawColor(renderer, 100, 100, 120, 255);
-  SDL_RenderDrawRect(renderer, &box);
-  if (pendingUseCall_) {
-    SDL_SetRenderDrawColor(renderer, 0, 255, 0, 255);
-    SDL_Rect inner = {lx + 3, y + 3, 10, 10};
-    SDL_RenderFillRect(renderer, &inner);
-  }
-  filterCheckRect_ = {lx, y, width_ - 20, 16};
+  // Filter: Call/Grid — hidden in "of DE" mode (always callsign)
+  filterCheckRect_ = {0, 0, 0, 0};
+  if (!pendingOfDe_) {
+    box = {lx, y, 16, 16};
+    SDL_SetRenderDrawColor(renderer, themes.rowStripe1.r, themes.rowStripe1.g, themes.rowStripe1.b, 255);
+    SDL_RenderFillRect(renderer, &box);
+    SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g, themes.border.b, 255);
+    SDL_RenderDrawRect(renderer, &box);
+    if (pendingUseCall_) {
+      SDL_SetRenderDrawColor(renderer, themes.success.r, themes.success.g, themes.success.b, 255);
+      SDL_Rect inner = {lx + 3, y + 3, 10, 10};
+      SDL_RenderFillRect(renderer, &inner);
+    }
+    filterCheckRect_ = {lx, y, width_ - 20, 16};
 
-  t = fontMgr_.renderText(renderer,
-                          pendingUseCall_ ? "Filter: Callsign" : "Filter: Grid",
-                          white, cellFontSize_, &tw, &th);
-  if (t) {
-    SDL_Rect tr = {lx + 24, y + (16 - th) / 2, tw, th};
-    SDL_RenderCopy(renderer, t, nullptr, &tr);
-    MemoryMonitor::getInstance().destroyTexture(t);
+    t = fontMgr_.renderText(renderer,
+                            pendingUseCall_ ? "Filter: Callsign" : "Filter: Grid",
+                            white, cellFontSize_, &tw, &th);
+    if (t) {
+      SDL_Rect tr = {lx + 24, y + (16 - th) / 2, tw, th};
+      SDL_RenderCopy(renderer, t, nullptr, &tr);
+      MemoryMonitor::getInstance().destroyTexture(t);
+    }
   }
 
   // Buttons at bottom
-  int btnW = 60;
-  int btnH = 24;
+  int btnW = 80;
+  int btnH = 28;
   int btnY = y_ + height_ - btnH - 6;
 
   // Cancel
   cancelBtnRect_ = {cx - btnW - 10, btnY, btnW, btnH};
-  SDL_SetRenderDrawColor(renderer, 60, 20, 20, 255);
+  SDL_SetRenderDrawColor(renderer, themes.danger.r, themes.danger.g,
+                         themes.danger.b, 255);
   SDL_RenderFillRect(renderer, &cancelBtnRect_);
-  SDL_SetRenderDrawColor(renderer, 150, 50, 50, 255);
+  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g, themes.border.b, 255);
   SDL_RenderDrawRect(renderer, &cancelBtnRect_);
-  t = fontMgr_.renderText(renderer, "Cancel", white, cellFontSize_, &tw, &th);
+  t = fontMgr_.renderText(renderer, "Cancel", themes.bg, cellFontSize_, &tw, &th);
   if (t) {
     SDL_Rect tr = {cancelBtnRect_.x + (btnW - tw) / 2,
                    cancelBtnRect_.y + (btnH - th) / 2, tw, th};
@@ -357,11 +352,12 @@ void LiveSpotPanel::renderSetup(SDL_Renderer *renderer) {
 
   // Done
   doneBtnRect_ = {cx + 10, btnY, btnW, btnH};
-  SDL_SetRenderDrawColor(renderer, 20, 60, 20, 255);
+  SDL_SetRenderDrawColor(renderer, themes.success.r, themes.success.g,
+                         themes.success.b, 255);
   SDL_RenderFillRect(renderer, &doneBtnRect_);
-  SDL_SetRenderDrawColor(renderer, 50, 150, 50, 255);
+  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g, themes.border.b, 255);
   SDL_RenderDrawRect(renderer, &doneBtnRect_);
-  t = fontMgr_.renderText(renderer, "Done", white, cellFontSize_, &tw, &th);
+  t = fontMgr_.renderText(renderer, "Done", themes.bg, cellFontSize_, &tw, &th);
   if (t) {
     SDL_Rect tr = {doneBtnRect_.x + (btnW - tw) / 2,
                    doneBtnRect_.y + (btnH - th) / 2, tw, th};
@@ -370,8 +366,12 @@ void LiveSpotPanel::renderSetup(SDL_Renderer *renderer) {
   }
 }
 
-bool LiveSpotPanel::onMouseUp(int mx, int my, Uint16 /*mod*/) {
+bool LiveSpotPanel::onMouseUp(int mx, int my, Uint16 /*mod*/, int clicks) {
   if (mx < x_ || mx >= x_ + width_ || my < y_ || my >= y_ + height_)
+    return false;
+
+  // Top 10% -> widget selection (let PaneContainer handle it)
+  if (my < y_ + height_ / 10)
     return false;
 
   if (showSetup_) {
@@ -392,8 +392,6 @@ bool LiveSpotPanel::onMouseUp(int mx, int my, Uint16 /*mod*/) {
   if (gridCellH_ <= 0 || gridColW_ <= 0)
     return false;
 
-  int rows = kNumBands / 2;
-
   int relX = mx - (x_ + gridPad_);
   int relY = my - gridTop_;
   if (relX < 0 || relY < 0)
@@ -401,17 +399,26 @@ bool LiveSpotPanel::onMouseUp(int mx, int my, Uint16 /*mod*/) {
 
   int col = relX / gridColW_;
   int row = relY / gridCellH_;
-  if (col < 0 || col > 1 || row < 0 || row >= rows)
+  if (col < 0 || col >= gridCols_ || row < 0 || row >= gridRows_)
     return false;
 
-  int bandIdx = col * rows + row;
+  int bandIdx = col * gridRows_ + row;
   if (bandIdx < 0 || bandIdx >= kNumBands)
     return false;
 
   store_->toggleBand(bandIdx);
+  if (config_.propOverlay != PropOverlayType::None && bandIdx < kNumBands) {
+    static constexpr const char *kPropBands[] = {
+        "80m","60m","40m","30m","20m","17m","15m","12m","10m","6m"
+    };
+    const std::string &name = kBands[bandIdx].name;
+    for (auto *b : kPropBands)
+      if (name == b) { config_.propBand = name; break; }
+  }
   // Persist the change
   config_.liveSpotsBands = store_->getSelectedBandsMask();
   cfgMgr_.save(config_);
+  if (onBandSelected_) onBandSelected_(bandIdx);
   return true;
 }
 
@@ -433,7 +440,8 @@ bool LiveSpotPanel::handleSetupClick(int mx, int my) {
     pendingOfDe_ = !pendingOfDe_;
     return true;
   }
-  if (mx >= filterCheckRect_.x &&
+  if (!pendingOfDe_ &&
+      mx >= filterCheckRect_.x &&
       mx <= filterCheckRect_.x + filterCheckRect_.w &&
       my >= filterCheckRect_.y &&
       my <= filterCheckRect_.y + filterCheckRect_.h) {
@@ -507,14 +515,15 @@ SDL_Rect LiveSpotPanel::getActionRect(const std::string &action) const {
       if (idx >= 0 && idx < kNumBands) {
         // Re-calculate cell position based on verified grid logic from render()
         // Grid is 2 columns x (kNumBands/2) rows
-        int rows = kNumBands / 2;
+        int cols = (height_ > 300) ? 1 : 2;
+        int rows = kNumBands / cols;
         int col = idx / rows;
         int row = idx % rows;
 
         // We need to know gridTop_ etc, which are cached in render()
         // If render hasn't run, these might be 0.
         int pad = 2; // Hardcoded pad from render
-        int colW = (width_ - 2 * pad) / 2;
+        int colW = (width_ - 2 * pad) / cols;
         // height of grid area roughly
         int footerH = 14; // approx
         int gH = (height_ - footerH - pad) - gridTop_;
@@ -537,8 +546,17 @@ bool LiveSpotPanel::performAction(const std::string &action) {
       int idx = StringUtils::safe_stoi(action.substr(12));
       if (idx >= 0 && idx < kNumBands) {
         store_->toggleBand(idx);
+        if (config_.propOverlay != PropOverlayType::None) {
+          static constexpr const char *kPropBands[] = {
+              "80m","60m","40m","30m","20m","17m","15m","12m","10m","6m"
+          };
+          const std::string &name = kBands[idx].name;
+          for (auto *b : kPropBands)
+            if (name == b) { config_.propBand = name; break; }
+        }
         config_.liveSpotsBands = store_->getSelectedBandsMask();
         cfgMgr_.save(config_);
+        if (onBandSelected_) onBandSelected_(idx);
         return true;
       }
     } catch (...) {
@@ -555,3 +573,9 @@ nlohmann::json LiveSpotPanel::getDebugData() const {
   j["selectedBands"] = config_.liveSpotsBands;
   return j;
 }
+
+REGISTER_WIDGET("live_spots", "Live Spots", true, false, {
+  return std::make_unique<LiveSpotPanel>(
+      0, 0, 0, 0, deps.fontMgr, *deps.spotProvider, deps.spotStore,
+      deps.appCfg, deps.cfgMgr);
+})

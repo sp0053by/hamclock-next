@@ -1,7 +1,9 @@
 #include "BeaconPanel.h"
+#include "WidgetRegistry.h"
 #include "../core/BeaconData.h"
 #include "../core/Logger.h"
 #include "../core/MemoryMonitor.h"
+#include "../core/LiveSpotData.h"
 #include "../core/Theme.h"
 #include "FontCatalog.h"
 #include "RenderUtils.h"
@@ -65,49 +67,25 @@ void BeaconPanel::render(SDL_Renderer *renderer) {
 
   ThemeColors themes = getThemeColors(theme_);
 
-  // Background
-  SDL_SetRenderDrawBlendMode(
-      renderer, (theme_ == "glass") ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
-  SDL_SetRenderDrawColor(renderer, themes.bg.r, themes.bg.g, themes.bg.b,
-                         themes.bg.a);
-  SDL_Rect rect = {x_, y_, width_, height_};
-  SDL_RenderFillRect(renderer, &rect);
+  renderChrome(renderer);
 
-  // Border
-  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g,
-                         themes.border.b, themes.border.a);
-  SDL_RenderDrawRect(renderer, &rect);
+  bool isNarrow = (width_ < 100 || height_ < 140);
+  int titleH = 20;
 
-  bool isNarrow = (width_ < 100);
+  // Standard Title
+  const char *titleText = isNarrow ? "NCDXF" : "NCDXF Beacons";
+  auto *cat = fontMgr_.catalog();
+  FontStyle titleStyle = isNarrow ? FontStyle::CaptionBold : FontStyle::MicroBold;
+  cat->drawText(renderer, titleText, x_ + 10, y_ + 5, themes.accent, titleStyle);
 
   if (isNarrow) {
-    // Narrow Layout (Fidelity Mode style)
+    // Narrow Layout
     int pad = 4;
-    int centerX = x_ + width_ / 2;
-    int curY = y_ + pad;
+    int curY = y_ + titleH + pad;
 
-    // Title - Use cached texture
-    char titleKey[64];
-    snprintf(titleKey, sizeof(titleKey), "NCDXF_%d_%d_%d_%d_1", themes.text.r,
-             themes.text.g, themes.text.b, labelFontSize_);
-    auto &titleCache = getCachedText(renderer, titleKey, "NCDXF", themes.text,
-                                     labelFontSize_, true);
-    if (titleCache.texture) {
-      SDL_Rect titleDst = {centerX - titleCache.w / 2,
-                           curY + labelFontSize_ / 2 - titleCache.h / 2,
-                           titleCache.w, titleCache.h};
-      SDL_RenderCopy(renderer, titleCache.texture, nullptr, &titleDst);
-    }
-    curY += labelFontSize_ + 4;
+    // (Old layout-specific title was here, now replaced by standard one above)
 
-    // Band colors (approx based on screenshot)
-    SDL_Color bandColors[] = {
-        {255, 255, 0, 255},   // 20m: Yellow
-        {150, 255, 0, 255},   // 17m: Green
-        {0, 255, 200, 255},   // 15m: Cyan
-        {0, 150, 255, 255},   // 12m: Blue
-        {255, 180, 200, 255}, // 10m: Pink
-    };
+    // Use kBands colors (5-9 map to 20m, 17m, 15m, 12m, 10m)
     const char *freqs[] = {"14.10", "18.11", "21.15", "24.93", "28.20"};
 
     int availableH = (height_ - curY - 6);
@@ -120,7 +98,7 @@ void BeaconPanel::render(SDL_Renderer *renderer) {
       int triSize = 6; // Fixed small size like original
 
       // Draw indicator (Triangle)
-      SDL_Color c = bandColors[i];
+      SDL_Color c = kBands[i + 5].color;
       RenderUtils::drawTriangle(
           renderer, (float)iconX - triSize, (float)iconY + triSize * 0.5f,
           (float)iconX + triSize, (float)iconY + triSize * 0.5f, (float)iconX,
@@ -128,11 +106,12 @@ void BeaconPanel::render(SDL_Renderer *renderer) {
 
       // Frequency - Use cached texture
       char freqKey[64];
+      const SDL_Color &c_freq = kBands[i + 5].color;
       snprintf(freqKey, sizeof(freqKey), "%s_%d_%d_%d_%d_0", freqs[i],
-               bandColors[i].r, bandColors[i].g, bandColors[i].b,
+               c_freq.r, c_freq.g, c_freq.b,
                callfontSize_);
       auto &freqCache = getCachedText(renderer, freqKey, freqs[i],
-                                      bandColors[i], callfontSize_, false);
+                                      kBands[i + 5].color, callfontSize_, false);
       if (freqCache.texture) {
         SDL_Rect freqDst = {x_ + 20, ry + rowH / 2 - freqCache.h / 2,
                             freqCache.w, freqCache.h};
@@ -144,7 +123,7 @@ void BeaconPanel::render(SDL_Renderer *renderer) {
     int barH = 2;
     SDL_Rect progRect = {x_ + 2, y_ + height_ - barH - 2,
                          (int)((width_ - 4) * progress_), barH};
-    SDL_SetRenderDrawColor(renderer, 0, 200, 255, 255);
+    SDL_SetRenderDrawColor(renderer, themes.accent.r, themes.accent.g, themes.accent.b, 255);
     SDL_RenderFillRect(renderer, &progRect);
     return;
   }
@@ -198,7 +177,8 @@ void BeaconPanel::render(SDL_Renderer *renderer) {
       if (a.index == i) {
         int cellX = x_ + pad + callWidth + a.bandIndex * bandWidth;
         SDL_Rect cell = {cellX + 2, rowY, bandWidth - 4, rowHeight - 1};
-        SDL_SetRenderDrawColor(renderer, 0, 255, 0, 255);
+        SDL_Color bc = kBands[a.bandIndex + 5].color;
+        SDL_SetRenderDrawColor(renderer, bc.r, bc.g, bc.b, bc.a);
         SDL_RenderFillRect(renderer, &cell);
       }
     }
@@ -208,30 +188,36 @@ void BeaconPanel::render(SDL_Renderer *renderer) {
   int barH = 2;
   SDL_Rect progressRect = {x_ + pad, y_ + height_ - barH - 2,
                            (int)((width_ - 2 * pad) * progress_), barH};
-  SDL_SetRenderDrawColor(renderer, 0, 200, 255, 255);
+  SDL_SetRenderDrawColor(renderer, themes.accent.r, themes.accent.g, themes.accent.b, themes.accent.a);
   SDL_RenderFillRect(renderer, &progressRect);
 }
 
 void BeaconPanel::onResize(int x, int y, int w, int h) {
   Widget::onResize(x, y, w, h);
 
-  // Clear texture cache if dimensions changed (font sizes will change)
-  if (w != lastWidth_ || h != lastHeight_) {
+  // Clear texture cache if dimensions or render scale changed
+  float currentScale = fontMgr_.renderScale();
+  if (w != lastWidth_ || h != lastHeight_ || currentScale != lastRenderScale_) {
     clearTextCache();
     lastWidth_ = w;
     lastHeight_ = h;
+    lastRenderScale_ = currentScale;
   }
 
   auto *cat = fontMgr_.catalog();
   labelFontSize_ = cat->ptSize(FontStyle::FastBold);
   callfontSize_ = cat->ptSize(FontStyle::MediumBold);
 
-  if (w < 100) {
+  if (w < 100 || h < 140) {
     labelFontSize_ = cat->ptSize(FontStyle::Micro); // "NCDXF"
     callfontSize_ =
-        cat->ptSize(FontStyle::Micro); // Frequencies (12px fits ~24px row)
-  } else if (h < 120) {
-    labelFontSize_ = cat->ptSize(FontStyle::Micro);
+        cat->ptSize(FontStyle::FastBold); // Frequencies
+  } else {
+    labelFontSize_ = cat->ptSize(FontStyle::FastBold);
     callfontSize_ = cat->ptSize(FontStyle::Micro);
   }
 }
+
+REGISTER_WIDGET("ncdxf", "NCDXF", false, false, {
+  return std::make_unique<BeaconPanel>(0, 0, 0, 0, deps.fontMgr, *deps.beaconProvider);
+})

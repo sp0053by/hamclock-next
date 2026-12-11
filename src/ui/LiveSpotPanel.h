@@ -6,6 +6,7 @@
 #include "Widget.h"
 
 #include <SDL.h>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -20,13 +21,21 @@ public:
   void update() override;
   void render(SDL_Renderer *renderer) override;
   void onResize(int x, int y, int w, int h) override;
-  bool onMouseUp(int mx, int my, Uint16 mod) override;
+  bool onMouseUp(int mx, int my, Uint16 mod, int clicks) override;
 
   std::string getName() const override { return "LiveSpots"; }
+  const char *typeId() const override { return "live_spots"; }
+  std::string getDisplayName() const override { return "Live Spots"; }
+  bool isScrollable() const override { return true; }
+  bool requiresConfigKey() const override { return false; }
   std::vector<std::string> getActions() const override;
   bool performAction(const std::string &action) override;
   SDL_Rect getActionRect(const std::string &action) const override;
   nlohmann::json getDebugData() const override;
+
+  void setOnBandSelected(std::function<void(int bandIdx)> cb) {
+    onBandSelected_ = std::move(cb);
+  }
 
 private:
   void renderSetup(SDL_Renderer *renderer);
@@ -38,6 +47,7 @@ private:
   std::shared_ptr<LiveSpotDataStore> store_;
   AppConfig &config_;
   ConfigManager &cfgMgr_;
+  uint32_t lastVer_ = 0;
 
   // Snapshot of last-rendered data (to detect changes)
   int lastCounts_[kNumBands] = {};
@@ -86,6 +96,10 @@ private:
   int gridBottom_ = 0;
   int gridCellH_ = 0;
   int gridColW_ = 0;
+  int gridRows_ = 0;
+  int gridCols_ = 0;
   int gridPad_ = 2;
   SDL_Rect footerRect_ = {};
+
+  std::function<void(int)> onBandSelected_;
 };

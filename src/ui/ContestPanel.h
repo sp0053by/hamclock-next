@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../core/ConfigManager.h"
 #include "../core/ContestData.h"
 #include "FontManager.h"
 #include "Widget.h"
@@ -11,22 +12,26 @@ struct SDL_Renderer;
 class ContestPanel : public Widget {
 public:
   ContestPanel(int x, int y, int w, int h, FontManager &fontMgr,
-               std::shared_ptr<ContestStore> store);
+               std::shared_ptr<ContestStore> store, AppConfig &config);
 
   void update() override;
   void render(SDL_Renderer *renderer) override;
   void onResize(int x, int y, int w, int h) override;
-  bool onMouseUp(int mx, int my, Uint16 mod) override;
+  bool onMouseUp(int mx, int my, Uint16 mod, int clicks) override;
   bool onKeyDown(SDL_Keycode key, Uint16 mod) override;
   bool isModalActive() const override { return popupOpen_; }
 
   std::string getName() const override { return "ContestPanel"; }
+  const char *typeId() const override { return "contests"; }
+  std::string getDisplayName() const override { return "Contests"; }
+  bool isScrollable() const override { return true; }
 
 private:
   void renderPopup(SDL_Renderer *renderer);
 
   FontManager &fontMgr_;
   std::shared_ptr<ContestStore> store_;
+  AppConfig &config_;
   ContestData currentData_;
   bool dataValid_ = false;
 

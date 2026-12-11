@@ -1,7 +1,10 @@
 #include "LocalPanel.h"
+#include "WidgetRegistry.h"
 #include "../core/Astronomy.h"
 #include "../core/MemoryMonitor.h"
 #include "../core/Theme.h"
+#include "../core/TimeUtils.h"
+#include "../core/ConfigManager.h"
 #include "FontCatalog.h"
 
 #include <algorithm>
@@ -25,23 +28,27 @@ void LocalPanel::destroyCache() {
 void LocalPanel::update() {
   auto now = std::chrono::system_clock::now();
   std::time_t t = std::chrono::system_clock::to_time_t(now);
-  std::tm utc{};
-  Astronomy::portable_gmtime(&t, &utc);
 
-  // Crude local time offset from longitude (truncate toward zero)
-  double lon = state_->deLocation.lon;
-  int utcOffset = static_cast<int>(lon / 15.0);
-
-  int localHour = (utc.tm_hour + utcOffset + 24) % 24;
-  int localMin = utc.tm_min;
+  // Use the user's configured global timezone (defaultTzOffset).
+  // Sentinel 999 = OS local time (DST-aware); any other value = fixed UTC offset.
+  AppConfig cfg = ConfigManager::instance().getConfig();
+  std::tm local{};
+  double utcOffsetHours;
+  if (cfg.defaultTzOffset == 999) {
+    Astronomy::portable_localtime(&t, &local);
+    utcOffsetHours = Astronomy::portable_utcoffset(&t, &local) / 3600.0;
+  } else {
+    std::time_t tzTime = t + static_cast<std::time_t>(cfg.defaultTzOffset * 3600LL);
+    Astronomy::portable_gmtime(&tzTime, &local);
+    utcOffsetHours = cfg.defaultTzOffset;
+  }
 
   lineText_[0] = "DE:";
 
   char buf[64];
-  std::snprintf(buf, sizeof(buf), "%02d:%02d", localHour, localMin);
-  lineText_[1] = buf;
+  lineText_[1] = TimeUtils::hm(local.tm_hour, local.tm_min);
 
-  std::snprintf(buf, sizeof(buf), "%02d", utc.tm_sec);
+  std::snprintf(buf, sizeof(buf), "%02d", local.tm_sec);
   currentSec_ = buf;
 
   static constexpr const char *kDays[] = {"Sun", "Mon", "Tue", "Wed",
@@ -49,19 +56,18 @@ void LocalPanel::update() {
   static constexpr const char *kMonths[] = {"Jan", "Feb", "Mar", "Apr",
                                             "May", "Jun", "Jul", "Aug",
                                             "Sep", "Oct", "Nov", "Dec"};
-  std::snprintf(buf, sizeof(buf), "%s, %d %s %04d", kDays[utc.tm_wday],
-                utc.tm_mday, kMonths[utc.tm_mon], 1900 + utc.tm_year);
+  std::snprintf(buf, sizeof(buf), "%s, %d %s %04d", kDays[local.tm_wday],
+                local.tm_mday, kMonths[local.tm_mon], 1900 + local.tm_year);
   lineText_[2] = buf;
 
-  // Sunrise / Sunset
-  int doy = utc.tm_yday + 1;
+  // Sunrise / Sunset (sun times are in UTC decimal hours; convert to local)
+  int doy = local.tm_yday + 1;
   SunTimes st = Astronomy::calculateSunTimes(state_->deLocation.lat,
                                              state_->deLocation.lon, doy);
 
   if (st.hasRise && st.hasSet) {
-    // Convert UTC sun times to local
-    double localRise = st.sunrise + utcOffset;
-    double localSet = st.sunset + utcOffset;
+    double localRise = st.sunrise + utcOffsetHours;
+    double localSet = st.sunset + utcOffsetHours;
     auto norm24 = [](double &h) {
       while (h < 0.0)
         h += 24.0;
@@ -112,18 +118,9 @@ void LocalPanel::render(SDL_Renderer *renderer) {
   SDL_RenderSetClipRect(renderer, &clip);
 
   ThemeColors themes = getThemeColors(theme_);
+  AppConfig cfg = ConfigManager::instance().getConfig();
 
-  // Background
-  SDL_SetRenderDrawBlendMode(
-      renderer, (theme_ == "glass") ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
-  SDL_SetRenderDrawColor(renderer, themes.bg.r, themes.bg.g, themes.bg.b,
-                         themes.bg.a);
-  SDL_RenderFillRect(renderer, &clip);
-
-  // Draw pane border
-  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g,
-                         themes.border.b, themes.border.a);
-  SDL_RenderDrawRect(renderer, &clip);
+  renderChrome(renderer);
 
   int pad = static_cast<int>(width_ * 0.06f);
 
@@ -137,8 +134,15 @@ void LocalPanel::render(SDL_Renderer *renderer) {
       themes.warning, // Weather 2
   };
 
-  int curY = y_ + pad;
+  std::string myCall = "DE";
+  fontMgr_.catalog()->drawText(renderer, myCall, x_ + 10, y_ + 5, themes.accent,
+                               FontStyle::MicroBold);
+
+  int titleH = 20;
+  int curY = y_ + titleH + pad / 2;
   for (int i = 0; i < kNumLines; ++i) {
+    if (i == 0 && lineText_[i] == "DE:")
+      continue;
     bool needRedraw = !lineTex_[i] || (lineText_[i] != lastLineText_[i]) ||
                       (lineFontSize_[i] != lastLineFontSize_[i]);
     if (needRedraw) {
@@ -216,3 +220,7 @@ nlohmann::json LocalPanel::getDebugData() const {
   }
   return json;
 }
+
+REGISTER_WIDGET("de_info", "DE Info", false, false, {
+  return std::make_unique<LocalPanel>(0, 0, 0, 0, deps.fontMgr, deps.state, deps.deWeatherStore);
+})

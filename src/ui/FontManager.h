@@ -17,16 +17,31 @@ public:
   FontManager() = default;
   ~FontManager() {
     closeAll();
+    closeGlyphAll();
     clearCache();
   }
 
   void setCatalog(FontCatalog *cat) { catalog_ = cat; }
   FontCatalog *catalog() const { return catalog_; }
 
+  // Set the glyph fallback font shared across all instances.
+  // Call once at startup after TTF_Init(). Data must remain valid for
+  // program lifetime. Used to render symbol codepoints (U+0370-03FF,
+  // U+2000-2BFF) when the user has selected a custom text font.
+  static void setGlyphFont(const unsigned char *data, unsigned int size) {
+    glyphData_ = data;
+    glyphSize_ = size;
+  }
+
   // Render scale: physicalOutputHeight / logicalHeight (e.g., 1080/480 = 2.25).
   // When > 1.0, text is super-sampled at physical resolution for crispness.
   void setRenderScale(float scale) { renderScale_ = std::max(1.0f, scale); }
   float renderScale() const { return renderScale_; }
+
+  // Tune the persistent text cache limit at runtime (default: 300).
+  // Call with a lower value (e.g. 100) on low-memory devices.
+  void setVolatileCacheLimit(size_t limit) { volatileCacheLimit_ = limit; }
+  void setTextCacheLimit(size_t limit) { textCacheLimit_ = limit; }
 
   FontManager(const FontManager &) = delete;
   FontManager &operator=(const FontManager &) = delete;
@@ -34,13 +49,30 @@ public:
   bool loadFromMemory(const unsigned char *data, unsigned int size,
                       int defaultPtSize) {
     closeAll();
+    clearCache();
+    filePath_.clear();
     data_ = data;
     size_ = size;
     defaultSize_ = defaultPtSize;
     return getFont(defaultPtSize) != nullptr;
   }
 
-  bool ready() const { return data_ != nullptr; }
+  bool loadFromFile(const std::string &path, int defaultPtSize) {
+    closeAll();
+    clearCache();
+    data_ = nullptr;
+    size_ = 0;
+    filePath_ = path;
+    defaultSize_ = defaultPtSize;
+    if (getFont(defaultPtSize) == nullptr) {
+      std::fprintf(stderr, "FontManager: failed to load font from file '%s'\n",
+                   path.c_str());
+      return false;
+    }
+    return true;
+  }
+
+  bool ready() const { return data_ != nullptr || !filePath_.empty(); }
 
   // Get a font at the requested point size (cached).
   TTF_Font *getFont(int ptSize) {
@@ -49,19 +81,28 @@ public:
     if (it != cache_.end())
       return it->second;
 
-    if (!data_)
-      return nullptr;
-
-    SDL_RWops *rw = SDL_RWFromConstMem(data_, size_);
-    if (!rw)
-      return nullptr;
-
-    TTF_Font *font = TTF_OpenFontRW(rw, 1, ptSize); // 1 = auto-close rw
-    if (!font) {
-      std::fprintf(stderr,
-                   "FontManager: failed to open embedded font at %dpt: %s\n",
-                   ptSize, TTF_GetError());
-      return nullptr;
+    TTF_Font *font = nullptr;
+    if (!filePath_.empty()) {
+      font = TTF_OpenFont(filePath_.c_str(), ptSize);
+      if (!font) {
+        std::fprintf(stderr,
+                     "FontManager: failed to open font '%s' at %dpt: %s\n",
+                     filePath_.c_str(), ptSize, TTF_GetError());
+        return nullptr;
+      }
+    } else {
+      if (!data_)
+        return nullptr;
+      SDL_RWops *rw = SDL_RWFromConstMem(data_, size_);
+      if (!rw)
+        return nullptr;
+      font = TTF_OpenFontRW(rw, 1, ptSize); // 1 = auto-close rw
+      if (!font) {
+        std::fprintf(stderr,
+                     "FontManager: failed to open embedded font at %dpt: %s\n",
+                     ptSize, TTF_GetError());
+        return nullptr;
+      }
     }
     cache_[ptSize] = font;
     return font;
@@ -91,20 +132,39 @@ public:
       renderPt = std::clamp(static_cast<int>(basePt * renderScale_), 8, 600);
     }
 
-    TTF_Font *font = getFont(renderPt);
+    bool useGlyph =
+        !filePath_.empty() && glyphData_ && hasSymbolCodepoint(text);
+    TTF_Font *font = useGlyph ? getGlyphFont(renderPt) : getFont(renderPt);
     if (!font)
       return nullptr;
 
-    // Apply bold style if requested
+    // Apply bold style if requested (not applicable to glyph font)
     int prevStyle = TTF_GetFontStyle(font);
-    if (bold) {
+    if (bold && !useGlyph) {
       TTF_SetFontStyle(font, prevStyle | TTF_STYLE_BOLD);
     }
 
-    SDL_Surface *surface = TTF_RenderUTF8_Blended(font, text.c_str(), color);
+    // Detect if we actually need wrapping
+    bool hasNewline = (text.find('\n') != std::string::npos);
+
+    SDL_Surface *surface = nullptr;
+    if (!hasNewline) {
+      // Use non-wrapped version for single lines.
+      // This ensures list boxes and normal UI text never wrap unexpectedly.
+      surface = TTF_RenderUTF8_Blended(font, text.c_str(), color);
+    } else {
+      // Multi-line text.
+      // Calculate exact required width to avoid the 2048px greedy surface
+      // issue. We add a small 4px buffer to account for rounding errors.
+      int measuredW = getLogicalWidth(text, basePt, bold);
+      int physicalWrapWidth =
+          std::max(1, static_cast<int>(measuredW * renderScale_) + 4);
+      surface = TTF_RenderUTF8_Blended_Wrapped(font, text.c_str(), color,
+                                               physicalWrapWidth);
+    }
 
     // Restore previous style
-    if (bold) {
+    if (bold && !useGlyph) {
       TTF_SetFontStyle(font, prevStyle);
     }
 
@@ -118,11 +178,12 @@ public:
       if (SDL_GetRendererInfo(renderer, &info) == 0) {
         maxW_ = info.max_texture_width;
         maxH_ = info.max_texture_height;
-#if defined(__linux__) || defined(__arm__) || defined(__aarch64__)
-        if (maxW_ > 2048)
-          maxW_ = 2048;
-        if (maxH_ > 2048)
-          maxH_ = 2048;
+#if (defined(__arm__) || defined(__aarch64__)) && defined(__linux__)
+        // RPi/Linux ARM only — not macOS Apple Silicon.
+        if (maxW_ > 1024)
+          maxW_ = 1024;
+        if (maxH_ > 1024)
+          maxH_ = 1024;
 #endif
       }
     }
@@ -173,17 +234,19 @@ public:
       return;
 
     int basePt = ptSize > 0 ? ptSize : defaultSize_;
-    
+
     // Heuristic for volatile text (timers, etc.) that changes every frame
     bool volatileText =
         forceVolatile ||
-        (text.length() >= 5 && ((text.find(':') != std::string::npos && text.find(':', text.find(':') + 1) != std::string::npos) ||
-                                text.find("Up ") != std::string::npos ||
-                                (text.find('s') != std::string::npos &&
-                                 text.find('m') != std::string::npos)));
+        (text.length() >= 5 &&
+         ((text.find(':') != std::string::npos &&
+           text.find(':', text.find(':') + 1) != std::string::npos) ||
+          text.find("Up ") != std::string::npos ||
+          (text.find('s') != std::string::npos &&
+           text.find('m') != std::string::npos)));
 
     if (volatileText) {
-      VolatileCacheKey key{x, y, basePt, bold};
+      VolatileCacheKey key{x, y, basePt, bold, color};
       auto it = volatileCache_.find(key);
 
       // If we have a cached texture and the text is unchanged, just draw it.
@@ -200,7 +263,8 @@ public:
 
       // Text has changed or is new, we need to re-render.
       int w = 0, h = 0;
-      SDL_Texture *tex = renderText(renderer, text, color, basePt, &w, &h, bold);
+      SDL_Texture *tex =
+          renderText(renderer, text, color, basePt, &w, &h, bold);
       if (!tex)
         return;
 
@@ -208,7 +272,13 @@ public:
       if (it != volatileCache_.end()) {
         MemoryMonitor::getInstance().destroyTexture(it->second.texture);
       }
-      
+
+      // Prune volatile cache if it gets too large (no size cap previously
+      // caused unbounded GPU BO growth on long-running embedded devices).
+      if (volatileCache_.size() > volatileCacheLimit_) {
+        pruneVolatileCache();
+      }
+
       // Store the new texture and its text content in the volatile cache.
       volatileCache_[key] = {tex, w, h, SDL_GetTicks(), text};
 
@@ -233,15 +303,16 @@ public:
         SDL_RenderCopy(renderer, it->second.texture, nullptr, &dst);
         return;
       }
-      
+
       // Not in cache - render new texture
       int w = 0, h = 0;
-      SDL_Texture *tex = renderText(renderer, text, color, ptSize, &w, &h, bold);
+      SDL_Texture *tex =
+          renderText(renderer, text, color, ptSize, &w, &h, bold);
       if (!tex)
         return;
 
       // Prune cache if it gets too large
-      if (textCache_.size() > 300) {
+      if (textCache_.size() > textCacheLimit_) {
         pruneCache();
       }
       // Add to cache
@@ -267,6 +338,51 @@ public:
     if (renderScale_ > 1.01f) {
       renderPt = std::clamp(static_cast<int>(basePt * renderScale_), 8, 600);
     }
+    bool useGlyph =
+        !filePath_.empty() && glyphData_ && hasSymbolCodepoint(text);
+    TTF_Font *font = useGlyph ? getGlyphFont(renderPt) : getFont(renderPt);
+    if (!font)
+      return 0;
+
+    int prevStyle = TTF_GetFontStyle(font);
+    if (bold && !useGlyph) {
+      TTF_SetFontStyle(font, prevStyle | TTF_STYLE_BOLD);
+    }
+    int maxW = 0;
+    size_t start = 0;
+    while (start < text.length()) {
+      size_t end = text.find('\n', start);
+      std::string line =
+          text.substr(start, (end == std::string::npos) ? std::string::npos
+                                                        : (end - start));
+      int w = 0, h = 0;
+      TTF_SizeUTF8(font, line.empty() ? " " : line.c_str(), &w, &h);
+      if (w > maxW)
+        maxW = w;
+      if (end == std::string::npos)
+        break;
+      start = end + 1;
+    }
+
+    if (bold && !useGlyph) {
+      TTF_SetFontStyle(font, prevStyle);
+    }
+
+    // Add 1px buffer for safety against rounding issues
+    return static_cast<int>((maxW + 1) / renderScale_);
+  }
+
+  // Returns the height of the text in logical units.
+  // Correctly accounts for multi-line text and renderScale_.
+  int getLogicalHeight(const std::string &text, int ptSize = 0,
+                       bool bold = false, int wrapWidth = 2048) {
+    if (text.empty())
+      return 0;
+    int basePt = ptSize > 0 ? ptSize : defaultSize_;
+    int renderPt = basePt;
+    if (renderScale_ > 1.01f) {
+      renderPt = std::clamp(static_cast<int>(basePt * renderScale_), 8, 600);
+    }
     TTF_Font *font = getFont(renderPt);
     if (!font)
       return 0;
@@ -275,13 +391,27 @@ public:
     if (bold) {
       TTF_SetFontStyle(font, prevStyle | TTF_STYLE_BOLD);
     }
-    int w = 0, h = 0;
-    TTF_SizeText(font, text.c_str(), &w, &h);
+
+    int lineCount = 0;
+    int fontHeight = TTF_FontHeight(font);
+    size_t start = 0;
+    while (start < text.length()) {
+      lineCount++;
+      size_t end = text.find('\n', start);
+      if (end == std::string::npos)
+        break;
+      start = end + 1;
+    }
+    // Handle trailing newline
+    if (!text.empty() && text.back() == '\n')
+      lineCount++;
+
     if (bold) {
       TTF_SetFontStyle(font, prevStyle);
     }
 
-    return static_cast<int>(w / renderScale_);
+    return static_cast<int>((fontHeight * std::max(1, lineCount)) /
+                            renderScale_);
   }
 
   void clearCache() {
@@ -322,12 +452,24 @@ private:
   struct VolatileCacheKey {
     int x, y, ptSize;
     bool bold;
+    SDL_Color color;
 
     bool operator<(const VolatileCacheKey &other) const {
-      if (x != other.x) return x < other.x;
-      if (y != other.y) return y < other.y;
-      if (ptSize != other.ptSize) return ptSize < other.ptSize;
-      return bold < other.bold;
+      if (x != other.x)
+        return x < other.x;
+      if (y != other.y)
+        return y < other.y;
+      if (ptSize != other.ptSize)
+        return ptSize < other.ptSize;
+      if (bold != other.bold)
+        return bold < other.bold;
+      if (color.r != other.color.r)
+        return color.r < other.color.r;
+      if (color.g != other.color.g)
+        return color.g < other.color.g;
+      if (color.b != other.color.b)
+        return color.b < other.color.b;
+      return color.a < other.color.a;
     }
   };
 
@@ -345,10 +487,43 @@ private:
   };
 
   void pruneCache() {
-    // Very simple: just clear everything if we hit the limit to keep it fast.
-    // Most UI text is stable, so this only happens if there's massive churn
-    // (like a log view).
-    clearCache();
+    // Evict the oldest 50% of text cache entries to prevent massive VRAM churn
+    if (textCache_.empty())
+      return;
+
+    std::vector<std::pair<TextCacheKey, CachedTexture>> entries(
+        textCache_.begin(), textCache_.end());
+
+    std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) {
+      return a.second.lastUsed < b.second.lastUsed;
+    });
+
+    size_t evictCount = std::max((size_t)1, textCache_.size() / 2);
+    for (size_t i = 0; i < evictCount; ++i) {
+      MemoryMonitor::getInstance().destroyTexture(entries[i].second.texture);
+      textCache_.erase(entries[i].first);
+    }
+  }
+
+  void pruneVolatileCache() {
+    // Evict the oldest 50% of volatile cache entries by LRU.
+    // Keys include (x,y) so stale positions from layout changes accumulate
+    // as ghost GPU BOs — this keeps the cache bounded.
+    if (volatileCache_.empty())
+      return;
+
+    std::vector<std::pair<VolatileCacheKey, CachedTextureWithText>> entries(
+        volatileCache_.begin(), volatileCache_.end());
+
+    std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) {
+      return a.second.lastUsed < b.second.lastUsed;
+    });
+
+    size_t evictCount = std::max((size_t)1, volatileCache_.size() / 2);
+    for (size_t i = 0; i < evictCount; ++i) {
+      MemoryMonitor::getInstance().destroyTexture(entries[i].second.texture);
+      volatileCache_.erase(entries[i].first);
+    }
   }
 
   void closeAll() {
@@ -358,14 +533,76 @@ private:
     cache_.clear();
   }
 
+  void closeGlyphAll() {
+    for (auto &[size, font] : glyphCache_) {
+      TTF_CloseFont(font);
+    }
+    glyphCache_.clear();
+  }
+
+  TTF_Font *getGlyphFont(int ptSize) {
+    ptSize = std::clamp(ptSize, 8, 600);
+    auto it = glyphCache_.find(ptSize);
+    if (it != glyphCache_.end())
+      return it->second;
+    if (!glyphData_)
+      return nullptr;
+    SDL_RWops *rw = SDL_RWFromConstMem(glyphData_, glyphSize_);
+    if (!rw)
+      return nullptr;
+    TTF_Font *font = TTF_OpenFontRW(rw, 1, ptSize);
+    if (!font)
+      return nullptr;
+    glyphCache_[ptSize] = font;
+    return font;
+  }
+
+  // Returns true if text contains any codepoint in the glyph font's covered
+  // ranges: Greek (U+0370-03FF) and Symbols/Dingbats (U+2000-2BFF).
+  static bool hasSymbolCodepoint(const std::string &text) {
+    const unsigned char *p =
+        reinterpret_cast<const unsigned char *>(text.c_str());
+    const unsigned char *end = p + text.size();
+    while (p < end) {
+      uint32_t cp = 0;
+      if (*p < 0x80) {
+        cp = *p++;
+      } else if ((*p & 0xE0) == 0xC0 && p + 1 < end) {
+        cp = uint32_t(*p++ & 0x1F) << 6;
+        cp |= uint32_t(*p++ & 0x3F);
+      } else if ((*p & 0xF0) == 0xE0 && p + 2 < end) {
+        cp = uint32_t(*p++ & 0x0F) << 12;
+        cp |= uint32_t(*p++ & 0x3F) << 6;
+        cp |= uint32_t(*p++ & 0x3F);
+      } else if ((*p & 0xF8) == 0xF0 && p + 3 < end) {
+        cp = uint32_t(*p++ & 0x07) << 18;
+        cp |= uint32_t(*p++ & 0x3F) << 12;
+        cp |= uint32_t(*p++ & 0x3F) << 6;
+        cp |= uint32_t(*p++ & 0x3F);
+      } else {
+        p++;
+        continue;
+      }
+      if ((cp >= 0x0370 && cp <= 0x03FF) || (cp >= 0x2000 && cp <= 0x2BFF))
+        return true;
+    }
+    return false;
+  }
+
   const unsigned char *data_ = nullptr;
   unsigned int size_ = 0;
+  std::string filePath_;
   int defaultSize_ = 24;
   float renderScale_ = 1.0f;
+  size_t textCacheLimit_ = 300;
+  size_t volatileCacheLimit_ = 100;
   std::map<int, TTF_Font *> cache_;
   std::map<TextCacheKey, CachedTexture> textCache_;
   std::map<VolatileCacheKey, CachedTextureWithText> volatileCache_;
   FontCatalog *catalog_ = nullptr;
   int maxW_ = 0;
   int maxH_ = 0;
+  std::map<int, TTF_Font *> glyphCache_;
+  static inline const unsigned char *glyphData_ = nullptr;
+  static inline unsigned int glyphSize_ = 0;
 };

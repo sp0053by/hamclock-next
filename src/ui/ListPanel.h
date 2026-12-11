@@ -34,10 +34,21 @@ protected:
     return defaultColor;
   }
 
+  // Overridable row text rendering. Default implementation handles cached
+  // single-string rendering.
+  virtual void renderRowText(SDL_Renderer *renderer, int index, int rx, int ry,
+                             int rw, int rh, SDL_Color color);
+
   FontManager &fontMgr_;
   std::string title_;
   std::vector<std::string> rows_;
   int highlightedIndex_ = -1;
+
+  // Geometry (calculated during render for subclasses to reuse)
+  int contentY_ = 0;
+  int rowH_ = 0;
+  int footerH_ = 0;
+  int titleAreaH_ = 20;
 
   SDL_Texture *titleTex_ = nullptr;
   int titleW_ = 0, titleH_ = 0;

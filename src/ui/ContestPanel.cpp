@@ -6,21 +6,32 @@
 #include <ctime>
 
 ContestPanel::ContestPanel(int x, int y, int w, int h, FontManager &fontMgr,
-                           std::shared_ptr<ContestStore> store)
-    : Widget(x, y, w, h), fontMgr_(fontMgr), store_(std::move(store)) {}
+                           std::shared_ptr<ContestStore> store, AppConfig &config)
+    : Widget(x, y, w, h), fontMgr_(fontMgr), store_(std::move(store)),
+      config_(config) {}
 
 void ContestPanel::update() {
   currentData_ = store_->get();
   dataValid_ = currentData_.valid;
 }
 
-// Format a time_point as "Feb 09 13:00z"
-static std::string formatContestTime(std::chrono::system_clock::time_point tp) {
+// Format a time_point with the configured timezone
+static std::string formatContestTime(std::chrono::system_clock::time_point tp,
+                                     int tzOffset, const std::string &tzLabel) {
   std::time_t t = std::chrono::system_clock::to_time_t(tp);
   struct tm buf{};
-  struct tm *tm = Astronomy::portable_gmtime(&t, &buf);
+  if (tzOffset == 999) {
+    Astronomy::portable_localtime(&t, &buf);
+  } else {
+    std::time_t ot = t + static_cast<std::time_t>(tzOffset) * 3600LL;
+    Astronomy::portable_gmtime(&ot, &buf);
+  }
+  static constexpr const char *kMon[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
   char s[32];
-  std::strftime(s, sizeof(s), "%b %d %H:%Mz", tm);
+  std::snprintf(s, sizeof(s), "%s %02d %02d:%02d %s",
+                kMon[buf.tm_mon], buf.tm_mday, buf.tm_hour, buf.tm_min,
+                tzLabel.c_str());
   return s;
 }
 
@@ -29,34 +40,25 @@ void ContestPanel::render(SDL_Renderer *renderer) {
     return;
 
   ThemeColors themes = getThemeColors(theme_);
+  auto *cat = fontMgr_.catalog();
 
-  // Background and border
-  SDL_SetRenderDrawBlendMode(
-      renderer, (theme_ == "glass") ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
-  SDL_SetRenderDrawColor(renderer, themes.bg.r, themes.bg.g, themes.bg.b,
-                         themes.bg.a);
-  SDL_Rect rect = {x_, y_, width_, height_};
-  SDL_RenderFillRect(renderer, &rect);
-  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g,
-                         themes.border.b, themes.border.a);
-  SDL_RenderDrawRect(renderer, &rect);
+  renderChrome(renderer);
 
   if (!dataValid_) {
-    fontMgr_.drawText(renderer, "Awaiting Contests...", x_ + 10,
-                      y_ + height_ / 2 - 8, themes.textDim, itemFontSize_);
+    cat->drawText(renderer, "Awaiting Contests...", x_ + 10,
+                  y_ + height_ / 2 - 8, themes.textDim, FontStyle::SmallRegular);
     if (popupOpen_)
       renderPopup(renderer);
     return;
   }
 
   auto now = std::chrono::system_clock::now();
+  int titleH = 20;
   int pad = 6;
-  int curY = y_ + pad;
+  cat->drawText(renderer, "Contests", x_ + 10, y_ + 5, themes.accent,
+                FontStyle::MicroBold);
 
-  // Header
-  fontMgr_.drawText(renderer, "Contests", x_ + pad, curY, themes.accent,
-                    labelFontSize_, true);
-  curY += labelFontSize_ + 6;
+  int curY = y_ + titleH + pad;
 
   // Separator line
   SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g,
@@ -69,7 +71,8 @@ void ContestPanel::render(SDL_Renderer *renderer) {
 
   // List contests
   int count = 0;
-  TTF_Font *font = fontMgr_.getFont(itemFontSize_);
+  int itemPt = cat->ptSize(FontStyle::Fast);
+  TTF_Font *font = fontMgr_.getFont(itemPt);
   if (!font) {
     if (popupOpen_)
       renderPopup(renderer);
@@ -87,7 +90,7 @@ void ContestPanel::render(SDL_Renderer *renderer) {
     std::string status = "";
 
     if (now >= c.startTime && now <= c.endTime) {
-      statusColor = {0, 255, 0, 255};
+      statusColor = themes.success;
       status = "NOW";
     } else {
       auto diff =
@@ -99,7 +102,7 @@ void ContestPanel::render(SDL_Renderer *renderer) {
       }
     }
 
-    int rowH = itemFontSize_ + 3;
+    int rowH = itemPt + 3;
     SDL_Rect stripeRect = {x_ + 1, curY - 1, width_ - 2, rowH};
     SDL_SetRenderDrawColor(
         renderer, (count % 2 == 0) ? themes.rowStripe1.r : themes.rowStripe2.r,
@@ -111,8 +114,8 @@ void ContestPanel::render(SDL_Renderer *renderer) {
     // Status (right-aligned)
     int sw, sh;
     TTF_SizeText(font, status.c_str(), &sw, &sh);
-    fontMgr_.drawText(renderer, status, x_ + width_ - pad - sw, curY,
-                      statusColor, itemFontSize_);
+    cat->drawText(renderer, status, x_ + width_ - pad - sw, curY, statusColor,
+                  FontStyle::Fast);
 
     // Title (truncated)
     int maxTitleW = width_ - pad * 2 - sw - 10;
@@ -126,14 +129,13 @@ void ContestPanel::render(SDL_Renderer *renderer) {
       }
       title += "..";
     }
-    fontMgr_.drawText(renderer, title, x_ + pad, curY, themes.text,
-                      itemFontSize_);
+    cat->drawText(renderer, title, x_ + pad, curY, themes.text, FontStyle::Fast);
 
     // Track for hit-testing
     displayedIndices_.push_back(i);
     rowRects_.push_back({x_, curY - 1, width_, rowH});
 
-    curY += itemFontSize_ + 2;
+    curY += itemPt + 2;
     count++;
   }
 
@@ -148,13 +150,14 @@ void ContestPanel::renderPopup(SDL_Renderer *renderer) {
 
   const Contest &c = currentData_.contests[selectedContestIdx_];
   ThemeColors themes = getThemeColors(theme_);
+  auto *cat = fontMgr_.catalog();
 
   // Popup covers the entire widget area
   SDL_Rect bg = {x_, y_, width_, height_};
 
   // Semi-transparent dark background
   SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-  SDL_SetRenderDrawColor(renderer, 0, 0, 0, 210);
+  SDL_SetRenderDrawColor(renderer, themes.bg.r, themes.bg.g, themes.bg.b, 210);
   SDL_RenderFillRect(renderer, &bg);
 
   // Border
@@ -165,14 +168,15 @@ void ContestPanel::renderPopup(SDL_Renderer *renderer) {
 
   int pad = 8;
   int curY = y_ + pad;
-  int lineH = itemFontSize_ + 4;
+  int lineH = cat->ptSize(FontStyle::Fast) + 4;
 
   // Clip to widget
   SDL_RenderSetClipRect(renderer, &bg);
 
   // Title — wrap if too wide
   {
-    TTF_Font *font = fontMgr_.getFont(itemFontSize_);
+    int itemPt = cat->ptSize(FontStyle::Fast);
+    TTF_Font *font = fontMgr_.getFont(itemPt);
     std::string title = c.title;
     if (font) {
       int maxW = width_ - pad * 2;
@@ -187,18 +191,18 @@ void ContestPanel::renderPopup(SDL_Renderer *renderer) {
         if (spacePos != std::string::npos) {
           std::string line1 = title.substr(0, spacePos);
           std::string line2 = title.substr(spacePos + 1);
-          fontMgr_.drawText(renderer, line1, x_ + pad, curY, themes.accent,
-                            itemFontSize_);
+          cat->drawText(renderer, line1, x_ + pad, curY, themes.accent,
+                        FontStyle::Fast);
           curY += lineH;
-          fontMgr_.drawText(renderer, line2, x_ + pad, curY, themes.accent,
-                            itemFontSize_);
+          cat->drawText(renderer, line2, x_ + pad, curY, themes.accent,
+                        FontStyle::Fast);
         } else {
-          fontMgr_.drawText(renderer, title, x_ + pad, curY, themes.accent,
-                            itemFontSize_);
+          cat->drawText(renderer, title, x_ + pad, curY, themes.accent,
+                        FontStyle::Fast);
         }
       } else {
-        fontMgr_.drawText(renderer, title, x_ + pad, curY, themes.accent,
-                          itemFontSize_);
+        cat->drawText(renderer, title, x_ + pad, curY, themes.accent,
+                      FontStyle::Fast);
       }
     }
     curY += lineH + 2;
@@ -216,7 +220,7 @@ void ContestPanel::renderPopup(SDL_Renderer *renderer) {
     SDL_Color statusColor = themes.text;
     if (now >= c.startTime && now <= c.endTime) {
       status = "Status: Running Now";
-      statusColor = {0, 255, 0, 255};
+      statusColor = themes.success;
     } else if (c.startTime > now) {
       auto diff =
           std::chrono::duration_cast<std::chrono::hours>(c.startTime - now);
@@ -228,33 +232,36 @@ void ContestPanel::renderPopup(SDL_Renderer *renderer) {
       status = "Status: Ended";
       statusColor = themes.textDim;
     }
-    fontMgr_.drawText(renderer, status, x_ + pad, curY, statusColor,
-                      itemFontSize_);
+    cat->drawText(renderer, status, x_ + pad, curY, statusColor,
+                  FontStyle::Fast);
     curY += lineH;
   }
 
   // Start / End times
   {
-    std::string startStr = "Start: " + formatContestTime(c.startTime);
-    std::string endStr = "End:   " + formatContestTime(c.endTime);
-    fontMgr_.drawText(renderer, startStr, x_ + pad, curY, themes.text,
-                      itemFontSize_);
+    std::string startStr = "Start: " + formatContestTime(c.startTime,
+                              config_.defaultTzOffset, config_.defaultTzLabel);
+    std::string endStr = "End:   " + formatContestTime(c.endTime,
+                              config_.defaultTzOffset, config_.defaultTzLabel);
+    cat->drawText(renderer, startStr, x_ + pad, curY, themes.text,
+                  FontStyle::Fast);
     curY += lineH;
-    fontMgr_.drawText(renderer, endStr, x_ + pad, curY, themes.text,
-                      itemFontSize_);
+    cat->drawText(renderer, endStr, x_ + pad, curY, themes.text,
+                  FontStyle::Fast);
     curY += lineH;
   }
 
   // Raw date desc if available (compact)
   if (!c.dateDesc.empty()) {
-    fontMgr_.drawText(renderer, c.dateDesc, x_ + pad, curY, themes.textDim,
-                      std::max(8, itemFontSize_ - 2));
+    cat->drawText(renderer, c.dateDesc, x_ + pad, curY, themes.textDim,
+                  FontStyle::Caption);
     curY += lineH;
   }
 
   // URL (truncated to fit)
   if (!c.url.empty()) {
-    TTF_Font *font = fontMgr_.getFont(std::max(8, itemFontSize_ - 2));
+    int capPt = cat->ptSize(FontStyle::Caption);
+    TTF_Font *font = fontMgr_.getFont(capPt);
     std::string url = c.url;
     if (font) {
       int maxW = width_ - pad * 2;
@@ -267,15 +274,15 @@ void ContestPanel::renderPopup(SDL_Renderer *renderer) {
       if (url.size() < c.url.size())
         url += "..";
     }
-    fontMgr_.drawText(renderer, url, x_ + pad, curY, themes.textDim,
-                      std::max(8, itemFontSize_ - 2));
+    cat->drawText(renderer, url, x_ + pad, curY, themes.textDim,
+                  FontStyle::Caption);
     curY += lineH;
   }
 
   // Dismiss hint at bottom
-  fontMgr_.drawText(renderer, "Tap to dismiss",
-                    x_ + width_ / 2, y_ + height_ - pad - itemFontSize_,
-                    themes.textDim, std::max(8, itemFontSize_ - 2), false, true);
+  cat->drawText(renderer, "Tap to dismiss", x_ + width_ / 2,
+                y_ + height_ - pad - cat->ptSize(FontStyle::Fast),
+                themes.textDim, FontStyle::Caption, true);
 
   SDL_RenderSetClipRect(renderer, nullptr);
 }
@@ -292,7 +299,7 @@ void ContestPanel::onResize(int x, int y, int w, int h) {
   }
 }
 
-bool ContestPanel::onMouseUp(int mx, int my, Uint16 mod) {
+bool ContestPanel::onMouseUp(int mx, int my, Uint16 mod, int clicks) {
   (void)mod;
 
   // Bounds check
@@ -305,6 +312,10 @@ bool ContestPanel::onMouseUp(int mx, int my, Uint16 mod) {
     selectedContestIdx_ = -1;
     return true;
   }
+
+  // Title bar → let PaneContainer show widget selector
+  if (my < y_ + 20)
+    return false;
 
   // Hit-test rows
   for (int i = 0; i < static_cast<int>(rowRects_.size()); ++i) {
@@ -328,3 +339,9 @@ bool ContestPanel::onKeyDown(SDL_Keycode key, Uint16 mod) {
   }
   return false;
 }
+
+#include "WidgetRegistry.h"
+REGISTER_WIDGET("contests", "Contests", true, false, {
+  return std::make_unique<ContestPanel>(0, 0, 0, 0, deps.fontMgr, deps.contestStore,
+                                        deps.appCfg);
+})

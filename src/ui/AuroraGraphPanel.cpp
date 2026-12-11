@@ -1,15 +1,18 @@
 #include "AuroraGraphPanel.h"
 #include "../core/Theme.h"
+#include "FontCatalog.h"
 
+#include "RenderUtils.h"
 #include <SDL.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 
 AuroraGraphPanel::AuroraGraphPanel(int x, int y, int w, int h,
-                                   FontManager &fontMgr,
+                                   FontManager &fontMgr, TextureManager &texMgr,
                                    std::shared_ptr<AuroraHistoryStore> store)
-    : Widget(x, y, w, h), fontMgr_(fontMgr), store_(std::move(store)) {}
+    : Widget(x, y, w, h), fontMgr_(fontMgr), texMgr_(texMgr),
+      store_(std::move(store)) {}
 
 void AuroraGraphPanel::update() {
   // Data is updated by NOAAProvider
@@ -17,23 +20,18 @@ void AuroraGraphPanel::update() {
 
 void AuroraGraphPanel::render(SDL_Renderer *renderer) {
   ThemeColors themes = getThemeColors(theme_);
+  auto *cat = fontMgr_.catalog();
 
-  // Background
-  SDL_SetRenderDrawBlendMode(
-      renderer, (theme_ == "glass") ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
-  SDL_SetRenderDrawColor(renderer, themes.bg.r, themes.bg.g, themes.bg.b,
-                         themes.bg.a);
-  SDL_Rect rect = {x_, y_, width_, height_};
-  SDL_RenderFillRect(renderer, &rect);
+  renderChrome(renderer);
 
-  // Draw pane border
-  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g,
-                         themes.border.b, themes.border.a);
-  SDL_RenderDrawRect(renderer, &rect);
+  int titleH = 20;
+  cat->drawText(renderer, "Aurora Chances", x_ + 10, y_ + 5, themes.accent,
+                FontStyle::MicroBold);
 
   if (!store_ || !store_->hasData()) {
-    fontMgr_.drawText(renderer, "Loading Aurora...", x_ + width_ / 2,
-                      y_ + height_ / 2, {150, 150, 150, 255}, 12, false, true);
+    cat->drawText(renderer, "Loading Aurora...", x_ + width_ / 2,
+                  y_ + titleH + (height_ - titleH) / 2, themes.textDim,
+                  FontStyle::Fast, true);
     return;
   }
 
@@ -41,29 +39,24 @@ void AuroraGraphPanel::render(SDL_Renderer *renderer) {
   auto history = store_->getHistory();
   float currentPercent = store_->getCurrentPercent();
 
-  // Title
-  fontMgr_.drawText(renderer, "Aurora Chances, max %", x_ + 5, y_ + 5,
-                    {0, 255, 128, 255}, 10);
-
-  // Display current value prominently
+  // Display current value prominently (top-right area)
   char valueText[32];
-  std::snprintf(valueText, sizeof(valueText), "%.0f", currentPercent);
+  std::snprintf(valueText, sizeof(valueText), "%.0f%%", currentPercent);
 
-  int valueFontSize = std::max(24, height_ / 3);
-  fontMgr_.drawText(renderer, valueText, x_ + width_ / 2, y_ + height_ / 4,
-                    {200, 200, 200, 255}, valueFontSize, false, true);
+  cat->drawText(renderer, valueText, x_ + width_ - 35, y_ + 5,
+                themes.text, FontStyle::SmallBold, true);
 
-  // Graph area
+  // Graph area - significantly expanded
   int graphX = x_ + 30;
-  int graphY = y_ + height_ / 2;
+  int graphY = y_ + titleH + 10;
   int graphW = width_ - 40;
-  int graphH = height_ / 2 - 30;
+  int graphH = height_ - titleH - 40;
 
   if (graphW < 50 || graphH < 30)
     return; // Too small to draw graph
 
   // Draw grid lines and labels
-  SDL_Color gridColor = {40, 40, 40, 255};
+  SDL_Color gridColor = themes.rowStripe1;
 
   // Horizontal grid lines (0, 20, 40, 60, 80, 100%)
   for (int pct = 0; pct <= 100; pct += 20) {
@@ -76,31 +69,28 @@ void AuroraGraphPanel::render(SDL_Renderer *renderer) {
     // Y-axis labels
     char label[8];
     std::snprintf(label, sizeof(label), "%d", pct);
-    fontMgr_.drawText(renderer, label, graphX - 20, gy - 4, {0, 255, 128, 255},
-                      8);
+    cat->drawText(renderer, label, graphX - 20, gy, themes.accent,
+                  FontStyle::Tiny, false, false, true);
   }
 
   // X-axis labels
-  fontMgr_.drawText(renderer, "-25", graphX, graphY + graphH + 10,
-                    {0, 255, 128, 255}, 8);
-  fontMgr_.drawText(renderer, "Hours", graphX + graphW / 2,
-                    graphY + graphH + 10, {0, 255, 128, 255}, 8, false, true);
-  fontMgr_.drawText(renderer, "0", graphX + graphW - 10, graphY + graphH + 10,
-                    {0, 255, 128, 255}, 8);
+  cat->drawText(renderer, "-25", graphX, graphY + graphH + 10, themes.accent,
+                FontStyle::Tiny, false, false, true);
+  cat->drawText(renderer, "Hours", graphX + graphW / 2, graphY + graphH + 10,
+                themes.accent, FontStyle::Tiny, true, false, true);
+  cat->drawText(renderer, "0", graphX + graphW - 10, graphY + graphH + 10,
+                themes.accent, FontStyle::Tiny, false, false, true);
 
   // Plot data
   if (history.size() < 2) {
-    fontMgr_.drawText(renderer, "Collecting history...", x_ + width_ / 2,
-                      y_ + (graphY + graphH / 2), {100, 100, 100, 255}, 10,
-                      false, true);
+    cat->drawText(renderer, "Collecting history...", x_ + width_ / 2,
+                  y_ + (graphY + graphH / 2), themes.textDim, FontStyle::Micro,
+                  true);
     return;
   }
 
   // Calculate time range (24 hours)
   auto now = std::chrono::system_clock::now();
-  auto oldest = now - std::chrono::hours(24);
-
-  SDL_SetRenderDrawColor(renderer, 0, 255, 0, 255); // Green line
 
   // Draw line graph
   for (size_t i = 1; i < history.size(); ++i) {
@@ -121,6 +111,10 @@ void AuroraGraphPanel::render(SDL_Renderer *renderer) {
     if (prevAge > 24.0f)
       continue;
 
+    // Don't draw line across large data gaps (> 1 hour)
+    if (prevAge - currAge > 1.0f)
+      continue;
+
     // Map to graph coordinates
     // X: 0 hours (now) = right edge, -24 hours = left edge
     int x1 = graphX + graphW - static_cast<int>(prevAge * graphW / 24.0f);
@@ -136,6 +130,107 @@ void AuroraGraphPanel::render(SDL_Renderer *renderer) {
     y1 = std::max(graphY, std::min(graphY + graphH, y1));
     y2 = std::max(graphY, std::min(graphY + graphH, y2));
 
-    SDL_RenderDrawLine(renderer, x1, y1, x2, y2);
+    // Dim color for Kp-estimated (backfill) segments
+    SDL_Color segColor = themes.success;
+    if (prev.isBackfill || curr.isBackfill) {
+      segColor.a = 160; // Dim estimated segments
+    }
+
+    SDL_Texture *lineAA = texMgr_.get("line_aa");
+    if (lineAA) {
+      std::vector<SDL_FPoint> segment = {{(float)x1, (float)y1},
+                                         {(float)x2, (float)y2}};
+      RenderUtils::drawPolylineTextured(renderer, lineAA, segment.data(),
+                                        segment.size(), 2.0f, segColor);
+    } else {
+      RenderUtils::drawThickLine(renderer, (float)x1, (float)y1, (float)x2,
+                                 (float)y2, 2.0f, segColor);
+    }
+  }
+
+  if (tooltip_.visible) {
+    renderTooltip(renderer, fontMgr_);
   }
 }
+
+void AuroraGraphPanel::onResize(int x, int y, int w, int h) {
+  Widget::onResize(x, y, w, h);
+}
+
+void AuroraGraphPanel::onMouseMove(int mx, int my) {
+  if (!store_ || !store_->hasData()) {
+    tooltip_.visible = false;
+    return;
+  }
+
+  // Graph area (must match render() logic EXACTLY)
+  int graphX = x_ + 30;
+  int graphY = y_ + 20 + 10; // titleH (20) + padding (10)
+  int graphW = width_ - 40;
+  int graphH = height_ - 20 - 40; // width_ - titleH - 40
+
+  if (mx < graphX || mx > graphX + graphW || my < graphY ||
+      my > graphY + graphH) {
+    tooltip_.visible = false;
+    return;
+  }
+
+  auto history = store_->getHistory();
+  if (history.size() < 2) {
+    tooltip_.visible = false;
+    return;
+  }
+
+  auto now = std::chrono::system_clock::now();
+
+  // Find nearest data point based on X coordinate
+  float bestDist = 99999.0f;
+  const AuroraDataPoint *bestPoint = nullptr;
+
+  for (const auto &p : history) {
+    auto age =
+        std::chrono::duration_cast<std::chrono::minutes>(now - p.timestamp)
+            .count() /
+        60.0f;
+
+    if (age > 24.0f)
+      continue;
+
+    int px = graphX + graphW - static_cast<int>(age * graphW / 24.0f);
+    float dist = std::abs(static_cast<float>(mx - px));
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestPoint = &p;
+    }
+  }
+
+  if (bestPoint && bestDist < 15.0f) {
+    auto ageMins = std::chrono::duration_cast<std::chrono::minutes>(
+                       now - bestPoint->timestamp)
+                       .count();
+    char buf[64];
+    const char *src = bestPoint->isBackfill ? " [Est.]" : "";
+    if (ageMins < 30) {
+      std::snprintf(buf, sizeof(buf), "%.0f%% (Now)%s", bestPoint->percent,
+                    src);
+    } else {
+      std::snprintf(buf, sizeof(buf), "%.0f%% (-%lldh %lldm)%s",
+                    bestPoint->percent, static_cast<long long>(ageMins / 60),
+                    static_cast<long long>(ageMins % 60), src);
+    }
+    tooltip_.text = buf;
+    tooltip_.x = mx;
+    tooltip_.y = my;
+    tooltip_.visible = true;
+    tooltip_.timestamp = SDL_GetTicks();
+  } else {
+    tooltip_.visible = false;
+  }
+}
+
+#include "WidgetRegistry.h"
+REGISTER_WIDGET("aurora_graph", "Aurora Graph", false, false, {
+  return std::make_unique<AuroraGraphPanel>(
+      0, 0, 0, 0, deps.fontMgr, deps.texMgr, deps.auroraHistoryStore);
+})
+

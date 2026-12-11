@@ -18,15 +18,68 @@ project(HamClock-Next
     LANGUAGES C CXX
 )
 
-if(EMSCRIPTEN)
-    # Use C++17 for WASM to avoid fmt/spdlog consteval issues in Emscripten's C++20 implementation
+if(EMSCRIPTEN OR IOS)
+    # Use C++17 for WASM/iOS to avoid fmt/spdlog consteval issues
     set(CMAKE_CXX_STANDARD 17)
 else()
     set(CMAKE_CXX_STANDARD 20)
 endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-add_compile_definitions(HAMCLOCK_VERSION="${HAMCLOCK_DISPLAY_VERSION}")
+
+# ── iOS cross-compile config ──────────────────────────────────────────────
+if(IOS)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "16.0" CACHE STRING "" FORCE)
+    # Use Apple SecureTransport (built into iOS) instead of mbedtls for CURL TLS
+    set(CURL_USE_SECTRANSP ON CACHE BOOL "" FORCE)
+    set(ENABLE_MBEDTLS OFF CACHE BOOL "" FORCE)
+    # Suppress tests in third-party deps (same pattern as Android)
+    set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+    set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+    set(BUILD_CURL_EXE OFF CACHE BOOL "" FORCE)
+    # Prevent host pkg-config from leaking macOS libraries into the iOS sysroot
+    macro(pkg_check_modules)
+        message(STATUS "iOS build: pkg_check_modules disabled")
+    endmacro()
+    # Pre-cache ApplicationServices to empty so find_library() in FreeType and
+    # HarfBuzz (pulled in by SDL2_ttf) skips the macOS host filesystem search.
+    # Both variable names are used across different library versions.
+    set(APPLICATIONSERVICES_LIBRARY "" CACHE FILEPATH "Disabled on iOS" FORCE)
+    set(APPLICATION_SERVICES_FRAMEWORK "" CACHE FILEPATH "Disabled on iOS" FORCE)
+    set(CORESERVICES_LIBRARY "" CACHE FILEPATH "Disabled on iOS" FORCE)
+    set(CORE_SERVICES_FRAMEWORK "" CACHE FILEPATH "Disabled on iOS" FORCE)
+
+    # Disable IMAGEIO backend for SDL2_image on iOS to avoid hardcoded ApplicationServices framework.
+    # iOS has ImageIO, but the SDL2_image CMakeLists.txt hardcodes the macOS-only ApplicationServices
+    # umbrella framework instead of linking ImageIO directly. Fall back to stb_image.
+    set(SDL2IMAGE_BACKEND_IMAGEIO OFF CACHE BOOL "Disabled on iOS" FORCE)
+endif()
+
+# Target architecture detection
+if(NOT HAMCLOCK_ARCH)
+    set(HAMCLOCK_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
+endif()
+
+# Installation type awareness (default to BIN if not specified)
+if(NOT HAMCLOCK_INSTALL_TYPE)
+    if(EMSCRIPTEN)
+        set(HAMCLOCK_INSTALL_TYPE "WASM")
+    else()
+        set(HAMCLOCK_INSTALL_TYPE "BIN")
+    endif()
+endif()
+
+# Build variant (unified = desktop/X11+Wayland, fb0 = kiosk/framebuffer, "" = not applicable)
+if(NOT HAMCLOCK_BUILD_VARIANT)
+    set(HAMCLOCK_BUILD_VARIANT "")
+endif()
+
+add_compile_definitions(HAMCLOCK_VERSION="v${HAMCLOCK_DISPLAY_VERSION}")
+add_compile_definitions(HAMCLOCK_INSTALL_TYPE="${HAMCLOCK_INSTALL_TYPE}")
+add_compile_definitions(HAMCLOCK_ARCH="${HAMCLOCK_ARCH}")
+add_compile_definitions(HAMCLOCK_BUILD_VARIANT="${HAMCLOCK_BUILD_VARIANT}")
+string(TIMESTAMP HAMCLOCK_BUILD_DATETIME "%Y-%m-%d %H:%M UTC" UTC)
+add_compile_definitions(HAMCLOCK_BUILD_DATETIME="${HAMCLOCK_BUILD_DATETIME}")
 
 # Pthreads are not enabled for WASM: the app is single-threaded in that
 # context and enabling them would require SharedArrayBuffer + COOP/COEP HTTP
@@ -44,6 +97,13 @@ set(SDL2IMAGE_BUILD_SHARED_LIBS OFF CACHE BOOL "Build shared SDL2_image library"
 
 # --- Build Options ---
 option(ENABLE_DEBUG_API "Enable debug API endpoints and live view (increases CPU usage)" OFF)
+option(ENABLE_ASAN "Enable AddressSanitizer + UBSan (Debug only)" OFF)
+set(HC_LOG_LEVEL "" CACHE STRING "Override compiled-in default log level (trace/debug/info/warn/error). Empty = warn.")
+
+if(HC_LOG_LEVEL)
+    add_compile_definitions(HC_LOG_LEVEL="${HC_LOG_LEVEL}")
+    message(STATUS "Log level override: ${HC_LOG_LEVEL}")
+endif()
 
 if(ENABLE_DEBUG_API)
     add_compile_definitions(ENABLE_DEBUG_API)
@@ -64,9 +124,11 @@ if(NOT EMSCRIPTEN)
         set(SDL2_STATIC ON CACHE BOOL "Build static SDL library" FORCE)
         # ...
         set(SDL_TEST OFF CACHE BOOL "Disable SDL tests")
-        set(SDL_JOYSTICK OFF CACHE BOOL "Disable SDL joystick")
-        set(SDL_HAPTIC OFF CACHE BOOL "Disable SDL haptic")
-        set(SDL_SENSOR OFF CACHE BOOL "Disable SDL sensor")
+        if(NOT ANDROID)
+            set(SDL_JOYSTICK OFF CACHE BOOL "Disable SDL joystick")
+            set(SDL_HAPTIC OFF CACHE BOOL "Disable SDL haptic")
+            set(SDL_SENSOR OFF CACHE BOOL "Disable SDL sensor")
+        endif()
 
         set(SDL_PIPEWIRE OFF CACHE BOOL "Disable SDL PipeWire audio")
 
@@ -109,6 +171,7 @@ if(NOT EMSCRIPTEN)
             GIT_REPOSITORY https://github.com/libsdl-org/SDL_image.git
             GIT_TAG        release-2.8.2
             GIT_SHALLOW    TRUE
+            GIT_SUBMODULES ""
         )
     endif()
 endif()
@@ -134,8 +197,9 @@ if(NOT EMSCRIPTEN)
     endif()
 endif()
 
-# 4. mbedtls (for static SSL on Linux/RPi)
-if(NOT WIN32 AND NOT EMSCRIPTEN)
+# 4. mbedtls (for static SSL on Linux/RPi/Android — cross-compiles cleanly with NDK)
+# iOS uses SecureTransport (built into the OS) — mbedtls is not needed.
+if(NOT WIN32 AND NOT EMSCRIPTEN AND NOT IOS)
     set(ENABLE_TESTING OFF CACHE BOOL "Disable mbedtls tests")
     set(ENABLE_PROGRAMS OFF CACHE BOOL "Disable mbedtls programs")
     set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "No fatal warnings")
@@ -146,6 +210,16 @@ if(NOT WIN32 AND NOT EMSCRIPTEN)
         GIT_SHALLOW    TRUE
     )
     FetchContent_MakeAvailable(mbedtls)
+    # Suppress warnings from mbedTLS targets
+    foreach(target mbedtls mbedx509 mbedcrypto)
+        if(TARGET ${target})
+            if(MSVC)
+                target_compile_options(${target} PRIVATE /w)
+            else()
+                target_compile_options(${target} PRIVATE -w)
+            endif()
+        endif()
+    endforeach()
     # Export paths for CURL's FindMbedTLS using absolute paths to bypass export set checks
     set(MBEDTLS_INCLUDE_DIR "${mbedtls_SOURCE_DIR}/include" CACHE PATH "" FORCE)
     set(MBEDTLS_LIBRARY "${mbedtls_BINARY_DIR}/library/libmbedtls.a" CACHE FILEPATH "" FORCE)
@@ -157,6 +231,9 @@ endif()
 if(NOT EMSCRIPTEN)
     if(WIN32)
         # Windows always uses vendored static build
+        set(USE_SYSTEM_CURL OFF)
+    elseif(IOS)
+        # iOS cross-compile: system CURL is macOS-targeted; always build from source
         set(USE_SYSTEM_CURL OFF)
     else()
         # On Linux/macOS, check for system CURL first
@@ -178,6 +255,15 @@ if(NOT EMSCRIPTEN)
         if(WIN32)
             set(CURL_USE_OPENSSL OFF CACHE BOOL "Disable OpenSSL on Windows (use Schannel)")
             set(CURL_USE_SCHANNEL ON CACHE BOOL "Use Windows native SSL")
+        elseif(IOS)
+            set(CURL_USE_OPENSSL OFF CACHE BOOL "Disable OpenSSL")
+            set(CURL_USE_MBEDTLS OFF CACHE BOOL "Disable mbedtls on iOS" FORCE)
+            set(CURL_USE_SECTRANSP ON CACHE BOOL "Use iOS/macOS SecureTransport" FORCE)
+            set(CURL_USE_SCHANNEL OFF CACHE BOOL "Disable Schannel on non-Windows")
+            # Prevent CURL from finding host (macOS) libraries that have no iOS equivalent
+            set(USE_LIBIDN2 OFF CACHE BOOL "Disable libidn2 on iOS" FORCE)
+            set(CURL_USE_LIBPSL OFF CACHE BOOL "Disable libpsl on iOS" FORCE)
+            set(CURL_USE_LIBSSH2 OFF CACHE BOOL "Disable libssh2 on iOS" FORCE)
         else()
             set(CURL_USE_OPENSSL OFF CACHE BOOL "Disable OpenSSL")
             set(CURL_USE_MBEDTLS ON CACHE BOOL "Use mbedtls for static build")
@@ -307,15 +393,7 @@ else()
     endif()
 endif()
 
-# libpredict is special because it forces -Werror and adds tests unconditionally.
-# We use Populate + add_subdirectory with EXCLUDE_FROM_ALL to isolate it.
-if(NOT libpredict_FOUND)
-    FetchContent_GetProperties(libpredict)
-    if(NOT libpredict_POPULATED)
-        FetchContent_Populate(libpredict)
-        add_subdirectory(${libpredict_SOURCE_DIR} ${libpredict_BINARY_DIR} EXCLUDE_FROM_ALL)
-    endif()
-endif()
+
 
 if(NOT USE_SYSTEM_CURL AND NOT EMSCRIPTEN)
     if(ENABLE_DEBUG_API)
@@ -337,7 +415,12 @@ if(NOT TARGET sqlite3)
     add_library(sqlite3 STATIC 
         ${sqlite3_amalgamation_SOURCE_DIR}/sqlite3.c
     )
-    target_include_directories(sqlite3 PUBLIC ${sqlite3_amalgamation_SOURCE_DIR})
+    target_include_directories(sqlite3 SYSTEM PUBLIC ${sqlite3_amalgamation_SOURCE_DIR})
+    if(MSVC)
+        target_compile_options(sqlite3 PRIVATE /w)
+    else()
+        target_compile_options(sqlite3 PRIVATE -w)
+    endif()
     if(UNIX)
         target_link_libraries(sqlite3 PRIVATE m dl)
     endif()
@@ -391,19 +474,30 @@ if(NOT TARGET SDL2_mixer::SDL2_mixer-static)
     endif()
 endif()
 
+# Explicitly suppress warnings for SDL2 targets
+foreach(target SDL2-static SDL2_ttf SDL2_image SDL2_mixer)
+    if(TARGET ${target})
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /w)
+        else()
+            target_compile_options(${target} PRIVATE -w)
+        endif()
+    endif()
+endforeach()
+
 # Special handling for libpredict (skipping tests)
 FetchContent_GetProperties(libpredict)
 if(NOT libpredict_POPULATED)
-    if(APPLE)
-        # macOS ld doesn't support --version-script used by libpredict shared build
-        set(PREDICT_SHARED OFF CACHE BOOL "Force static libpredict on macOS" FORCE)
-    endif()
     FetchContent_Populate(libpredict)
     include(GNUInstallDirs)
     set(LIBPREDICT_INCLUDE_DIR ${libpredict_BINARY_DIR}/include)
     include_directories(AFTER ${LIBPREDICT_INCLUDE_DIR})
     add_subdirectory(${libpredict_SOURCE_DIR}/include ${libpredict_BINARY_DIR}/include)
     add_subdirectory(${libpredict_SOURCE_DIR}/src ${libpredict_BINARY_DIR}/src)
+    if(APPLE)
+        # Apple ld doesn't support --version-script; strip it from the predict shared target
+        set_target_properties(predict PROPERTIES LINK_FLAGS "")
+    endif()
 endif()
 
 
@@ -416,17 +510,35 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (CMAKE_SYSTEM_PROCESSOR MATCHES "arm" 
     link_libraries(atomic)
 endif()
 
+# Find LibDRM (for DisplayPower KMS/DRM support)
+if(NOT EMSCRIPTEN AND NOT WIN32 AND NOT APPLE)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(LIBDRM QUIET libdrm)
+    if(LIBDRM_FOUND)
+        message(STATUS "Found libdrm: ${LIBDRM_VERSION}")
+        add_compile_definitions(HAS_LIBDRM)
+    else()
+        message(WARNING "libdrm not found. DRM DPMS support will be disabled.")
+    endif()
+endif()
+
 
 # --- Application Target ---
 
 set(HAMCLOCK_SOURCES
     src/main.cpp
+    src/core/DashboardContext.cpp
+    src/core/Theme.cpp
     src/core/Logger.cpp
     src/core/ConfigManager.cpp
+    src/core/EEPROMMigrator.cpp
     src/core/DatabaseManager.cpp
     src/core/OrbitPredictor.cpp
     src/core/DXClusterData.cpp
+    src/core/HeardMeStore.cpp
     src/core/DisplayPower.cpp
+    src/core/PaneRestrictions.cpp
+    src/core/GreylineCalculator.cpp
     src/core/BrightnessManager.cpp
     src/core/CPUMonitor.cpp
     src/core/SatelliteManager.cpp
@@ -436,20 +548,31 @@ set(HAMCLOCK_SOURCES
     src/core/SoundManager.cpp
     src/core/WorkerService.cpp
     src/core/PropEngine.cpp
+    src/core/VoacapEngine.cpp
     src/core/ActivityLocationManager.cpp
+    src/network/FrameCapture.cpp
     src/network/NetworkManager.cpp
     src/network/WebServer.cpp
+    src/network/WebServer_Routes.cpp
+    src/services/UpdateChecker.cpp
     src/services/NOAAProvider.cpp
+    src/services/FlareProvider.cpp
     src/services/RSSProvider.cpp
-    src/services/CloudProvider.cpp
+    src/services/BME280Provider.cpp
+    src/services/LTR329Provider.cpp
     src/services/ADIFProvider.cpp
     src/services/ActivityProvider.cpp
+    src/services/LoTWActivityProvider.cpp
+    src/services/ClublogProvider.cpp
+    src/services/LoTWProvider.cpp
     src/services/DRAPProvider.cpp
     src/services/LiveSpotProvider.cpp
+    src/services/ReachProvider.cpp
     src/services/DXClusterProvider.cpp
     src/services/AuroraProvider.cpp
     src/services/MufRtProvider.cpp
     src/services/WxMbProvider.cpp
+    src/services/GribCloudProvider.cpp
     src/services/IonosondeProvider.cpp
     src/services/HistoryProvider.cpp
     src/services/BandConditionsProvider.cpp
@@ -459,54 +582,130 @@ set(HAMCLOCK_SOURCES
     src/services/SDOProvider.cpp
     src/services/WeatherProvider.cpp
     src/services/CallbookProvider.cpp
+    src/services/FccProvider.cpp
     src/services/DstProvider.cpp
     src/services/SantaProvider.cpp
+    src/services/TropoProvider.cpp
+    src/services/LightningProvider.cpp
+    src/services/MeteorProvider.cpp
+    src/services/IonosondeProvider.cpp
+    src/services/SolarStormProvider.cpp
     src/services/RotatorService.cpp
     src/services/RigService.cpp
     src/services/GPSProvider.cpp
     src/services/AsteroidProvider.cpp
+    src/core/AsteroidPropagator.cpp
     src/services/RBNProvider.cpp
     src/services/QRZProvider.cpp
+    src/services/AlertsProvider.cpp
+    src/services/OpenMeteoForecastProvider.cpp
+    src/services/RepeaterProvider.cpp
+    src/services/HurricaneProvider.cpp
+    src/services/MarineProvider.cpp
+    src/services/WinlinkProvider.cpp
+    src/services/GreylineDXProvider.cpp
+    src/services/SpaceWeatherAlertProvider.cpp
     src/ui/ActivityPanels.cpp
     src/ui/ADIFPanel.cpp
+    src/ui/AlertsPanel.cpp
+    src/ui/BigClockPanel.cpp
+    src/ui/CallsignClock.cpp
+    src/ui/ClublogWantedPanel.cpp
+    src/ui/SolarCyclePanel.cpp
+    src/ui/GreylineWindowsPanel.cpp
+    src/ui/DXCCProgressPanel.cpp
+    src/ui/SpaceWeatherAlertsPanel.cpp
+    src/ui/NOAASpaceWxPanel.cpp
+    src/ui/VoacapDeDxPanel.cpp
     src/ui/AsteroidPanel.cpp
+    src/ui/ForecastPanel.cpp
+    src/ui/HurricanePanel.cpp
+    src/ui/MarinePanel.cpp
+    src/ui/RepeaterPanel.cpp
+    src/ui/WinlinkPanel.cpp
+    src/ui/GreylineDXPanel.cpp
     src/ui/AuroraPanel.cpp
     src/ui/AuroraGraphPanel.cpp
+    src/ui/KIndexAlertPanel.cpp
+    src/ui/SFITrendPanel.cpp
+    src/ui/QSORatePanel.cpp
+    src/ui/FlareLogPanel.cpp
+    src/ui/GreylineDXFilterPanel.cpp
+    src/ui/HeardMePanel.cpp
     src/ui/DXClusterPanel.cpp
-    src/ui/DXClusterSetup.cpp
     src/ui/BandConditionsPanel.cpp
     src/ui/BeaconPanel.cpp
     src/ui/ContestPanel.cpp
     src/ui/CountdownPanel.cpp
-    src/ui/CPUTempPanel.cpp
+    src/ui/SysInfoPanel.cpp
     src/ui/DRAPPanel.cpp
     src/ui/GimbalPanel.cpp
+    src/ui/GridProgressPanel.cpp
+    src/ui/GreylineModal.cpp
+    src/ui/PresetsModal.cpp
     src/ui/HistoryPanel.cpp
     src/ui/MoonPanel.cpp
     src/ui/SDOPanel.cpp
     src/ui/WeatherPanel.cpp
     src/ui/ClockAuxPanel.cpp
-    src/ui/DXPanel.cpp
-    src/ui/DXSatPane.cpp
+    src/ui/ENVPanel.cpp
+    src/ui/RigControlPanel.cpp
+    src/ui/DXInfo.cpp
+    src/ui/SatWidget.cpp
     src/ui/ListPanel.cpp
     src/ui/LiveSpotPanel.cpp
+    src/ui/LoTWSyncPanel.cpp
     src/ui/LocalPanel.cpp
     src/ui/MapWidget.cpp
+    src/ui/MapWidget_Input.cpp
+    src/ui/MapWidget_Overlays.cpp
     src/ui/MapViewMenu.cpp
     src/ui/PaneContainer.cpp
     src/ui/PlaceholderWidget.cpp
+    src/ui/PropColorCustomizer.cpp
+    src/ui/WidgetRegistry.cpp
+    src/ui/WidgetDescriptions.cpp
+    src/ui/ColorPicker.cpp
     src/ui/RenderUtils.cpp
     src/ui/RSSBanner.cpp
+    src/ui/SatelliteSetup.cpp
     src/ui/SatPanel.cpp
     src/ui/SetupScreen.cpp
+    src/ui/SetupScreen_Appearance.cpp
+    src/ui/SetupScreen_Config.cpp
+    src/ui/SetupScreen_Events.cpp
+    src/ui/SetupScreen_Identity.cpp
+    src/ui/SetupScreen_Network.cpp
+    src/ui/SetupScreen_Rig.cpp
+    src/ui/SetupScreen_Services.cpp
+    src/ui/SetupScreen_Spotting.cpp
+    src/ui/SetupScreen_Update.cpp
+    src/ui/SetupScreen_Watchlist.cpp
+    src/ui/SetupScreen_Widgets.cpp
+    src/ui/TextInput.cpp
     src/ui/SpaceWeatherPanel.cpp
+    src/ui/ThemeCustomizer.cpp
     src/ui/TimePanel.cpp
+    src/ui/TropoPanel.cpp
+    src/ui/LightningPanel.cpp
+    src/ui/MeteorPanel.cpp
+    src/ui/IonosondePanel.cpp
+    src/ui/SolarStormPanel.cpp
+    src/ui/SolarTimelinePanel.cpp
+    src/ui/CalendarPanel.cpp
+    src/ui/StopwatchPanel.cpp
+    src/ui/ReminderPanel.cpp
+    src/ui/UpdateOverlay.cpp
     src/ui/WidgetSelector.cpp
     src/ui/CallbookPanel.cpp
     src/ui/DstPanel.cpp
     src/ui/WatchlistPanel.cpp
+    src/ui/WorldClockPanel.cpp
     src/ui/EMEToolPanel.cpp
     src/ui/SantaPanel.cpp
+    src/ui/WASPanel.cpp
+    src/ui/WACRadarPanel.cpp
+    src/ui/ZoneHeatmapPanel.cpp
 )
 
 if(EMSCRIPTEN)
@@ -538,7 +737,8 @@ if(EMSCRIPTEN)
     )
 
     target_include_directories(hamclock-wasm PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${libpredict_BINARY_DIR}/include
     )
 
@@ -565,12 +765,20 @@ else()
         set(HC_WIN32_FLAG WIN32)
     endif()
 
-    add_executable(hamclock-next ${HC_WIN32_FLAG} ${HAMCLOCK_SOURCES})
+    if(ANDROID)
+        add_library(hamclock-next SHARED ${HAMCLOCK_SOURCES})
+    else()
+        add_executable(hamclock-next ${HC_WIN32_FLAG} ${HAMCLOCK_SOURCES})
+    endif()
 
     target_include_directories(hamclock-next PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_include_directories(hamclock-next SYSTEM PRIVATE
         ${libpredict_BINARY_DIR}/include
         ${SDL2_INCLUDE_DIRS}
+        ${LIBDRM_INCLUDE_DIRS}
     )
 
     target_link_libraries(hamclock-next PRIVATE
@@ -585,19 +793,57 @@ else()
         predict_static
         Threads::Threads
         httplib::httplib
-        fmt::fmt
         spdlog::spdlog
+        ${LIBDRM_LIBRARIES}
     )
+
+    # TTS: platform-native voice alerts
+    if(APPLE AND NOT IOS)
+        message(STATUS "TTS: macOS 'say' — voice alerts enabled")
+        target_compile_definitions(hamclock-next PRIVATE HAMCLOCK_AUDIO_TTS)
+    elseif(WIN32)
+        message(STATUS "TTS: Windows SAPI — voice alerts enabled")
+        target_compile_definitions(hamclock-next PRIVATE HAMCLOCK_AUDIO_TTS)
+        target_link_libraries(hamclock-next PRIVATE ole32 oleaut32)
+    else()
+        # Linux: flite (optional)
+        find_library(FLITE_LIB flite)
+        find_library(FLITE_VOICE_LIB flite_cmu_us_kal16)
+        find_path(FLITE_INCLUDE_DIR flite/flite.h)
+        if(FLITE_LIB AND FLITE_VOICE_LIB AND FLITE_INCLUDE_DIR)
+            message(STATUS "TTS: flite found — voice alerts enabled")
+            target_compile_definitions(hamclock-next PRIVATE HAMCLOCK_AUDIO_TTS)
+            target_link_libraries(hamclock-next PRIVATE
+                ${FLITE_LIB} ${FLITE_VOICE_LIB} flite_usenglish flite_cmulex)
+            target_include_directories(hamclock-next PRIVATE ${FLITE_INCLUDE_DIR})
+        else()
+            message(STATUS "TTS: flite not found — voice alerts disabled (install flite1-dev)")
+        endif()
+    endif()
 
     if(WIN32)
         add_definitions(-D_WIN32_WINNT=0x0601) # Target Windows 7+
-        target_link_libraries(hamclock-next PRIVATE ws2_32 psapi)
+        target_link_libraries(hamclock-next PRIVATE ws2_32 psapi iphlpapi)
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         # On Linux with GCC, link libstdc++ and libgcc statically for better portability
         target_link_options(hamclock-next PRIVATE -static-libstdc++ -static-libgcc)
     endif()
 
-    if(APPLE)
+    # Compiler warnings (non-Emscripten only; -Werror omitted until warnings are resolved)
+    if(MSVC)
+        target_compile_options(hamclock-next PRIVATE /W4)
+    else()
+        target_compile_options(hamclock-next PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    endif()
+
+    # AddressSanitizer + UBSan (opt-in, Debug builds only, Linux/macOS)
+    if(ENABLE_ASAN AND NOT WIN32)
+        target_compile_options(hamclock-next PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(hamclock-next PRIVATE -fsanitize=address,undefined)
+        message(STATUS "AddressSanitizer + UBSan enabled")
+    endif()
+
+    if(APPLE AND NOT IOS)
         # Clean up any leaked flags from dependencies that might have touched global linker flags
         string(REPLACE "-static-libgcc" "" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
         string(REPLACE "-static-libstdc++" "" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
@@ -605,7 +851,7 @@ else()
         # macOS App Bundle Configuration
         set_target_properties(hamclock-next PROPERTIES
             MACOSX_BUNDLE TRUE
-            MACOSX_BUNDLE_GUI_IDENTIFIER com.hamclock.next
+            MACOSX_BUNDLE_GUI_IDENTIFIER com.k4drw.hcn
             MACOSX_BUNDLE_BUNDLE_NAME "HamClock-Next"
             MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
             MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
@@ -622,6 +868,22 @@ else()
 
         target_sources(hamclock-next PRIVATE
             "${CMAKE_SOURCE_DIR}/packaging/macos/HamClockNext.icns"
+        )
+    endif()
+
+    if(IOS)
+        set_target_properties(hamclock-next PROPERTIES
+            MACOSX_BUNDLE TRUE
+            MACOSX_BUNDLE_GUI_IDENTIFIER "com.k4drw.hcn"
+            MACOSX_BUNDLE_BUNDLE_NAME "HamClock-Next"
+            MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+            MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+            XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
+            XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "16.0"
+            XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED "NO"
+            XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO"
+            XCODE_ATTRIBUTE_UISupportedInterfaceOrientations "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+            XCODE_ATTRIBUTE_UISupportedInterfaceOrientations_iPad "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         )
     endif()
     install(TARGETS hamclock-next

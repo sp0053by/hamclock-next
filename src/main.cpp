@@ -9,25 +9,28 @@
 #include "core/DisplayPower.h"
 #include "core/HamClockState.h"
 #include "core/LiveSpotData.h"
+#include "core/LoTWActivityData.h"
+#include "core/ClublogData.h"
 #include "core/PrefixManager.h"
 #include "core/RSSData.h"
 #include "core/RigData.h"
 #include "core/RotatorData.h"
 #include "core/SatelliteManager.h"
 #include "core/SolarData.h"
-#ifdef ENABLE_DEBUG_API
-#include "core/UIRegistry.h"
-#endif
 #include "core/SoundManager.h"
-#include "core/WidgetType.h"
+#include "ui/WidgetRegistry.h"
 #include "core/WorkerService.h"
 
+#include "network/FrameCapture.h"
 #include "network/NetworkManager.h"
 #include "network/WebServer.h"
 #include "services/ADIFProvider.h"
 #include "services/ActivityProvider.h"
+#include "services/AlertsProvider.h"
 #include "services/AsteroidProvider.h"
 #include "services/AuroraProvider.h"
+#include "services/BME280Provider.h"
+#include "services/LTR329Provider.h"
 #include "services/BandConditionsProvider.h"
 #include "services/BeaconProvider.h"
 #include "services/CallbookProvider.h"
@@ -35,68 +38,113 @@
 #include "services/DRAPProvider.h"
 #include "services/DXClusterProvider.h"
 #include "services/DstProvider.h"
+#include "services/FccProvider.h"
+#include "services/OpenMeteoForecastProvider.h"
 #include "services/GPSProvider.h"
 #include "services/HistoryProvider.h"
+#include "services/HurricaneProvider.h"
 #include "services/IonosondeProvider.h"
+#include "services/LightningProvider.h"
 #include "services/LiveSpotProvider.h"
+#include "services/MarineProvider.h"
+#include "services/MeteorProvider.h"
 #include "services/MoonProvider.h"
 #include "services/MufRtProvider.h"
-#include "services/CloudProvider.h"
 #include "services/NOAAProvider.h"
 #include "services/RBNProvider.h"
+#include "services/QRZProvider.h"
 #include "services/RSSProvider.h"
+#include "services/ReachProvider.h"
+#include "services/RepeaterProvider.h"
 #include "services/RigService.h"
 #include "services/RotatorService.h"
 #include "services/SDOProvider.h"
 #include "services/SantaProvider.h"
+#include "services/SolarStormProvider.h"
+#include "services/TropoProvider.h"
+#include "services/UpdateChecker.h"
 #include "services/WeatherProvider.h"
+#include "services/WinlinkProvider.h"
 #include "ui/ADIFPanel.h"
 #include "ui/ActivityPanels.h"
+#include "ui/AlertsPanel.h"
 #include "ui/AsteroidPanel.h"
 #include "ui/AuroraGraphPanel.h"
 #include "ui/AuroraPanel.h"
 #include "ui/BandConditionsPanel.h"
 #include "ui/BeaconPanel.h"
-#include "ui/CPUTempPanel.h"
 #include "ui/CallbookPanel.h"
 #include "ui/ClockAuxPanel.h"
 #include "ui/ContestPanel.h"
 #include "ui/CountdownPanel.h"
 #include "ui/DRAPPanel.h"
 #include "ui/DXClusterPanel.h"
-#include "ui/DXClusterSetup.h"
-#include "ui/DXSatPane.h"
+#include "ui/DXInfo.h"
 #include "ui/DebugOverlay.h"
 #include "ui/DstPanel.h"
 #include "ui/EMEToolPanel.h"
+#include "ui/ENVPanel.h"
 #include "ui/EmbeddedFont.h"
+#ifndef __EMSCRIPTEN__
+#include "ui/EmbeddedGlyphFont.h"
+#endif
 #include "ui/FontCatalog.h"
 #include "ui/FontManager.h"
+#include "ui/ForecastPanel.h"
 #include "ui/GimbalPanel.h"
 #include "ui/HistoryPanel.h"
+#include "ui/HurricanePanel.h"
+#include "ui/IonosondePanel.h"
 #include "ui/LayoutManager.h"
+#include "ui/LightningPanel.h"
 #include "ui/LiveSpotPanel.h"
 #include "ui/LocalPanel.h"
 #include "ui/MapWidget.h"
+#include "ui/MarinePanel.h"
+#include "ui/MeteorPanel.h"
 #include "ui/MoonPanel.h"
 #include "ui/PaneContainer.h"
 #include "ui/PlaceholderWidget.h"
 #include "ui/RSSBanner.h"
+#include "ui/ReminderPanel.h"
+#include "ui/RepeaterPanel.h"
 #include "ui/SDOPanel.h"
 #include "ui/SantaPanel.h"
 #include "ui/SetupScreen.h"
+#include "ui/SolarStormPanel.h"
 #include "ui/SpaceWeatherPanel.h"
+#include "ui/StopwatchPanel.h"
+#include "ui/SysInfoPanel.h"
 #include "ui/TextureManager.h"
 #include "ui/TimePanel.h"
+#include "ui/TropoPanel.h"
+#include "ui/UpdateOverlay.h"
 #include "ui/WatchlistPanel.h"
 #include "ui/WeatherPanel.h"
 #include "ui/WidgetSelector.h"
+#include "ui/WinlinkPanel.h"
 #include "ui/icon_png.h"
 
 #include "core/Constants.h"
+#include "core/GreylineDXData.h"
 #include "core/Logger.h"
+#include "services/GreylineDXProvider.h"
+#include "ui/GreylineDXPanel.h"
+#include "ui/RigControlPanel.h"
+#include "ui/SolarTimelinePanel.h"
+#include "core/CalendarData.h"
+#include "ui/CalendarPanel.h"
 #include <SDL.h>
 #include <SDL_image.h>
+#include <SDL_syswm.h>
+// SDL_syswm.h pulls in X11 headers on Linux which define None, Success, etc.
+// Undefine them before any other headers that use those identifiers as names.
+#ifdef None
+#undef None
+#endif
+#ifdef Success
+#undef Success
+#endif
 #include <SDL_ttf.h>
 #ifndef __EMSCRIPTEN__
 #include <curl/curl.h>
@@ -104,6 +152,7 @@
 #include <fcntl.h>
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -130,162 +179,11 @@ using namespace HamClock;
 #include <emscripten/html5.h>
 #endif
 
-// Forward declarations for Contexts
-struct DashboardContext;
+#include "core/DashboardContext.h"
 
-// Global application context (persistent state)
-struct AppContext {
-  // Core & Configuration
-  AppConfig appCfg;
-  ConfigManager cfgMgr;
-  std::shared_ptr<HamClockState> state;
-  bool appRunning = true;
-
-  // SDL Subsystem
-  SDL_Window *window = nullptr;
-  SDL_Renderer *renderer = nullptr;
-  int globalWinW = INITIAL_WIDTH;
-  int globalWinH = INITIAL_HEIGHT;
-  int globalDrawW = INITIAL_WIDTH;
-  int globalDrawH = INITIAL_HEIGHT;
-
-  // Layout Metrics
-  float layScale = 1.0f;
-  int layLogicalOffX = 0;
-  int layLogicalOffY = 0;
-  enum class AlignMode { Center, Left, Right };
-  AlignMode alignMode = AlignMode::Center;
-
-  // Data Stores
-  std::shared_ptr<SolarDataStore> solarStore;
-  std::shared_ptr<AuroraHistoryStore> auroraHistoryStore;
-  std::shared_ptr<WatchlistStore> watchlistStore;
-  std::shared_ptr<RSSDataStore> rssStore;
-  std::shared_ptr<WatchlistHitStore> watchlistHitStore;
-  std::shared_ptr<LiveSpotDataStore> spotStore;
-  std::shared_ptr<ActivityDataStore> activityStore;
-  std::shared_ptr<DXClusterDataStore> dxcStore;
-  std::shared_ptr<BandConditionsStore> bandStore;
-  std::shared_ptr<ContestStore> contestStore;
-  std::shared_ptr<MoonStore> moonStore;
-  std::shared_ptr<HistoryStore> historyStore;
-  std::shared_ptr<WeatherStore> deWeatherStore;
-  std::shared_ptr<WeatherStore> dxWeatherStore;
-  std::shared_ptr<CallbookStore> callbookStore;
-  std::shared_ptr<DstStore> dstStore;
-  std::shared_ptr<ADIFStore> adifStore;
-  std::shared_ptr<SantaStore> santaStore;
-  std::shared_ptr<RotatorDataStore> rotatorStore;
-  std::shared_ptr<RigDataStore> rigStore;
-
-  // Managers & Services
-  std::unique_ptr<NetworkManager> netManager;
-  PrefixManager prefixMgr;
-  std::shared_ptr<DisplayPower> displayPower;
-  std::shared_ptr<BrightnessManager> brightnessMgr;
-  std::shared_ptr<CPUMonitor> cpuMonitor;
-
-#ifndef __EMSCRIPTEN__
-  std::unique_ptr<WebServer> webServer;
-  std::unique_ptr<GPSProvider> gpsProvider;
-#endif
-
-  // Setup State
-  enum class SetupMode { None, Loading, Main, DXCluster };
-  SetupMode activeSetup = SetupMode::None;
-  std::unique_ptr<Widget> setupWidget;
-  std::unique_ptr<FontManager> setupFontMgr;
-
-  // Remote-config reload signal.  WebServer thread sets this to true after a
-  // successful POST /api/reload or /set_config; main_tick() reads and clears
-  // it, then re-applies the in-memory config to live state (callsign, proxy,
-  // themes, etc.) without tearing down the dashboard.
-  std::atomic<bool> configReloadRequested{false};
-
-  // Dashboard State (Transient)
-  std::unique_ptr<DashboardContext> dashboard;
-
-  void updateLayoutMetrics();
-};
-
-// Dashboard context (re-created on exit from setup)
-struct DashboardContext {
-  // Resources
-  FontManager fontMgr;
-  TextureManager texMgr;
-  FontCatalog fontCatalog;
-  DebugOverlay debugOverlay;
-
-  // Providers
-  std::unique_ptr<NOAAProvider> noaaProvider;
-  std::unique_ptr<RSSProvider> rssProvider;
-  std::unique_ptr<LiveSpotProvider> spotProvider;
-  std::unique_ptr<ActivityProvider> activityProvider;
-  std::unique_ptr<DXClusterProvider> dxcProvider;
-  std::unique_ptr<RBNProvider> rbnProvider;
-  std::unique_ptr<BandConditionsProvider> bandProvider;
-  std::unique_ptr<ContestProvider> contestProvider;
-  std::unique_ptr<MoonProvider> moonProvider;
-  std::unique_ptr<HistoryProvider> historyProvider;
-  std::unique_ptr<WeatherProvider> deWeatherProvider;
-  std::unique_ptr<WeatherProvider> dxWeatherProvider;
-  std::unique_ptr<SDOProvider> sdoProvider;
-  std::unique_ptr<DRAPProvider> drapProvider;
-  std::shared_ptr<AuroraProvider> auroraProvider;
-  std::shared_ptr<CallbookProvider> callbookProvider;
-  std::unique_ptr<DstProvider> dstProvider;
-  std::unique_ptr<ADIFProvider> adifProvider;
-  std::unique_ptr<MufRtProvider> mufRtProvider;
-  std::unique_ptr<CloudProvider> cloudProvider;
-  std::unique_ptr<IonosondeProvider> ionosondeProvider;
-  std::unique_ptr<SantaProvider> santaProvider;
-  std::unique_ptr<SatelliteManager> satMgr;
-  std::unique_ptr<AsteroidProvider> asteroidProvider;
-  std::unique_ptr<BeaconProvider> beaconProvider;
-
-  // Services
-#ifndef __EMSCRIPTEN__
-  std::unique_ptr<RotatorService> rotatorService;
-  std::unique_ptr<RigService> rigService;
-#endif
-
-  // UI Components
-  std::unique_ptr<TimePanel> timePanel;
-  std::unique_ptr<WidgetSelector> widgetSelector;
-  std::vector<std::unique_ptr<PaneContainer>> panes;
-  std::unique_ptr<LocalPanel> localPanel;
-  std::unique_ptr<DXSatPane> dxSatPane;
-  std::unique_ptr<MapWidget> mapArea;
-  std::unique_ptr<RSSBanner> rssBanner;
-  LayoutManager layout;
-
-  // Collections
-  std::map<WidgetType, std::unique_ptr<Widget>> widgetPool;
-  std::vector<Widget *> widgets;
-  std::vector<Widget *> eventWidgets;
-
-  // State
-  Uint32 lastFetchMs = 0;
-  Uint32 lastResizeMs = 0;
-  Uint32 lastFpsUpdate = 0;
-  int frames = 0;
-  Uint32 lastMouseMotionMs = 0;
-  bool cursorVisible = true;
-  Uint32 lastSleepAssert = 0;
-
-  // State for background data aggregation
-  std::vector<std::string> rssHeadlines[3];
-  bool rssDataDirty = false;
-
-  DashboardContext(AppContext &ctx);
-  ~DashboardContext() = default;
-
-  void update(AppContext &ctx);
-  void render(AppContext &ctx);
-};
 
 // Helper function to prevent RPi sleep
-static void preventRPiSleep(bool prevent, DisplayPower *dp = nullptr) {
+void preventRPiSleep(bool prevent, DisplayPower *dp = nullptr) {
 #ifdef __linux__
 #ifndef __EMSCRIPTEN__
   if (prevent) {
@@ -312,6 +210,15 @@ static void preventRPiSleep(bool prevent, DisplayPower *dp = nullptr) {
 // Global pointer for Emscripten
 static AppContext *g_app = nullptr;
 
+static std::string s_logLevel = "warn";
+static void applyLogLevel(const std::string &level) {
+  if (level == "trace" || level == "TRACE")       Log::setLevel(spdlog::level::trace);
+  else if (level == "debug" || level == "DEBUG")  Log::setLevel(spdlog::level::debug);
+  else if (level == "info" || level == "INFO")    Log::setLevel(spdlog::level::info);
+  else if (level == "warn" || level == "WARN")    Log::setLevel(spdlog::level::warn);
+  else if (level == "error" || level == "ERROR")  Log::setLevel(spdlog::level::err);
+}
+
 #ifdef __EMSCRIPTEN__
 // Called from JavaScript (via Module._hamclock_after_idbfs) once IDBFS has
 // synced from IndexedDB.  Only then is it safe to open files in the config
@@ -335,11 +242,17 @@ extern "C" EMSCRIPTEN_KEEPALIVE void hamclock_after_idbfs() {
         ctx.cfgMgr.configDir().string());
 
   if (ctx.cfgMgr.load(ctx.appCfg)) {
+    if (s_logLevel == "warn") applyLogLevel(ctx.appCfg.logLevel); // config overrides default only
     LOG_I("Main", "Config loaded: callsign={}", ctx.appCfg.callsign);
     ctx.state->deCallsign = ctx.appCfg.callsign;
     ctx.state->deGrid = ctx.appCfg.grid;
     ctx.state->deLocation = {ctx.appCfg.lat, ctx.appCfg.lon};
     ctx.netManager->setCorsProxyUrl(ctx.appCfg.corsProxyUrl);
+    ctx.netManager->setHubConfig(ctx.appCfg.hubMode, ctx.appCfg.hubIp,
+                                 ctx.appCfg.hubPort);
+    ctx.displayPower->setMethodByName(ctx.appCfg.displayPowerMethod);
+    SoundManager::getInstance().setMuted(ctx.appCfg.audioMuted);
+    SoundManager::getInstance().setVolume(ctx.appCfg.audioVolume);
     ctx.activeSetup = AppContext::SetupMode::None;
   } else {
     LOG_I("Main", "No saved config found — showing setup screen");
@@ -371,10 +284,18 @@ int main(int argc, char *argv[]) {
 #ifndef __EMSCRIPTEN__
   // Native: IDBFS does not exist; init log and DB immediately.
   Log::init(ctx.cfgMgr.configDir().string());
+  auto s_startupT0 = std::chrono::steady_clock::now();
+  auto logStartupPhase = [&](const char *phase) {
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - s_startupT0)
+                  .count();
+    LOG_I("Startup", "{}: +{}ms", phase, ms);
+  };
   if (!DatabaseManager::instance().init(ctx.cfgMgr.configDir() /
                                         "hamclock.db")) {
     LOG_E("Main", "Failed to initialize database");
   }
+  logStartupPhase("core init (log+db)");
 #else
   // WASM: Log::init and DatabaseManager::init are called AFTER IDBFS sync
   // completes inside hamclock_after_idbfs().  If we init them here the log
@@ -383,13 +304,10 @@ int main(int argc, char *argv[]) {
   Log::init(ctx.cfgMgr.configDir().string()); // stderr only until IDBFS ready
 #endif
 
-  ctx.displayPower = std::make_shared<DisplayPower>();
-  ctx.displayPower->init();
-
   // Parse command-line
   bool forceFullscreen = false;
   bool forceSoftware = false;
-  std::string logLevel = "warn";
+  bool forceLiveWeb = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -397,28 +315,46 @@ int main(int argc, char *argv[]) {
       forceFullscreen = true;
     } else if (arg == "-s" || arg == "--software") {
       forceSoftware = true;
+    } else if (arg == "--live-web") {
+      forceLiveWeb = true;
+    } else if (arg == "--show-cache-stats") {
+      ctx.appCfg.showCacheStats = true;
+    } else if (arg == "--no-audio") {
+      SoundManager::getInstance().disable();
     } else if (arg == "--log-level" && i + 1 < argc) {
-      logLevel = argv[++i];
+      s_logLevel = argv[++i];
     } else if (arg == "-h" || arg == "--help") {
       std::printf("Usage: hamclock-next [options]\n");
       return EXIT_SUCCESS;
     }
   }
 
-  // Set log level
-  if (logLevel == "debug" || logLevel == "DEBUG") {
-    Log::setLevel(spdlog::level::debug);
-  } else if (logLevel == "info" || logLevel == "INFO") {
-    Log::setLevel(spdlog::level::info);
-  } else if (logLevel == "warn" || logLevel == "WARN") {
-    Log::setLevel(spdlog::level::warn);
-  } else if (logLevel == "error" || logLevel == "ERROR") {
-    Log::setLevel(spdlog::level::err);
-  } else {
-    Log::setLevel(spdlog::level::warn);
+  applyLogLevel(s_logLevel);
+
+  // Headless detection: offscreen/dummy SDL driver or Docker environment
+  bool headlessMode = false;
+  {
+    const char *vd = SDL_GetHint(SDL_HINT_VIDEODRIVER);
+    if (!vd)
+      vd = getenv("SDL_VIDEODRIVER");
+    if (vd && (strcmp(vd, "offscreen") == 0 || strcmp(vd, "dummy") == 0))
+      headlessMode = true;
+  }
+  if (!headlessMode) {
+    if (std::filesystem::exists("/.dockerenv"))
+      headlessMode = true;
+  }
+  bool liveWebEnabled = forceLiveWeb || headlessMode;
+
+  // When headless, force the offscreen SDL video driver before SDL_Init
+  if (headlessMode) {
+    SDL_SetHint(SDL_HINT_VIDEODRIVER, "offscreen");
+    LOG_I("Main", "Headless mode: using offscreen SDL driver");
   }
 
-  LOG_INFO("Starting HamClock-Next v{}...", HAMCLOCK_VERSION);
+  ctx.displayPower = std::make_shared<DisplayPower>();
+
+  LOG_INFO("Starting HamClock-Next {}...", HAMCLOCK_VERSION);
 
 #ifdef __EMSCRIPTEN__
   // In WASM, IDBFS sync is async. Config is loaded later by
@@ -430,20 +366,17 @@ int main(int argc, char *argv[]) {
     ctx.activeSetup = AppContext::SetupMode::Main;
   } else if (!ctx.cfgMgr.load(ctx.appCfg)) {
     ctx.activeSetup = AppContext::SetupMode::Main;
+  } else {
+    if (s_logLevel == "warn") applyLogLevel(ctx.appCfg.logLevel); // config overrides default only
+    ctx.displayPower->setMethodByName(ctx.appCfg.displayPowerMethod);
+    SoundManager::getInstance().setMuted(ctx.appCfg.audioMuted);
+    SoundManager::getInstance().setVolume(ctx.appCfg.audioVolume);
   }
 #endif
 
   bool preventSleep = ctx.appCfg.preventSleep;
 
   // --- Init SDL2 ---
-  int numDrivers = SDL_GetNumVideoDrivers();
-  std::fprintf(stderr, "SDL Video Drivers available: ");
-  for (int i = 0; i < numDrivers; ++i) {
-    std::fprintf(stderr, "%s%s", SDL_GetVideoDriver(i),
-                 (i == numDrivers - 1) ? "" : ", ");
-  }
-  std::fprintf(stderr, "\n");
-
 #ifdef _WIN32
   WSADATA wsaData;
   if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
@@ -452,6 +385,7 @@ int main(int argc, char *argv[]) {
   }
 #endif
 
+  SDL_SetHint(SDL_HINT_APP_NAME, "HamClock-Next");
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER | SDL_INIT_EVENTS) != 0) {
     LOG_ERROR("SDL_Init failed: {}", SDL_GetError());
     return EXIT_FAILURE;
@@ -466,6 +400,9 @@ int main(int argc, char *argv[]) {
   if (!(IMG_Init(imgFlags) & imgFlags)) {
     LOG_ERROR("IMG_Init failed: {}", IMG_GetError());
   }
+#ifndef __EMSCRIPTEN__
+  logStartupPhase("SDL ready");
+#endif
 
   if (preventSleep) {
     SDL_DisableScreenSaver();
@@ -508,6 +445,11 @@ int main(int argc, char *argv[]) {
     windowFlags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
   }
 
+#ifdef __ANDROID__
+  // Always fullscreen on Android
+  windowFlags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+#endif
+
   ctx.window = SDL_CreateWindow("HamClock-Next", SDL_WINDOWPOS_CENTERED,
                                 SDL_WINDOWPOS_CENTERED, ctx.globalWinW,
                                 ctx.globalWinH, windowFlags);
@@ -520,11 +462,25 @@ int main(int argc, char *argv[]) {
                                   SDL_WINDOWPOS_CENTERED, ctx.globalWinW,
                                   ctx.globalWinH, windowFlags);
   }
+#ifndef __EMSCRIPTEN__
+  logStartupPhase("window created");
+#endif
 
   if (!ctx.window) {
     LOG_ERROR("SDL_CreateWindow failed: {}", SDL_GetError());
     return EXIT_FAILURE;
   }
+
+#if defined(__linux__) && !defined(__EMSCRIPTEN__) && defined(SDL_VIDEO_DRIVER_KMSDRM)
+  {
+    SDL_SysWMinfo wmInfo;
+    SDL_VERSION(&wmInfo.version);
+    if (SDL_GetWindowWMInfo(ctx.window, &wmInfo) &&
+        wmInfo.subsystem == SDL_SYSWM_KMSDRM) {
+      ctx.displayPower->setDrmFd(wmInfo.info.kmsdrm.drm_fd);
+    }
+  }
+#endif
 
 #ifdef __EMSCRIPTEN__
   // Resize the SDL window (and its backing canvas) whenever the browser
@@ -570,11 +526,18 @@ int main(int argc, char *argv[]) {
     LOG_ERROR("SDL_CreateRenderer failed");
     return EXIT_FAILURE;
   }
+#ifndef __EMSCRIPTEN__
+  logStartupPhase("renderer created");
+#endif
 
   if (TTF_Init() != 0) {
     LOG_ERROR("TTF_Init failed");
     return EXIT_FAILURE;
   }
+#ifndef __EMSCRIPTEN__
+  FontManager::setGlyphFont(glyphs_subset_ttf, glyphs_subset_ttf_len);
+  logStartupPhase("fonts loaded");
+#endif
 
   // --- Initialize Persistent State ---
   ctx.updateLayoutMetrics();
@@ -582,14 +545,24 @@ int main(int argc, char *argv[]) {
   ctx.netManager =
       std::make_unique<NetworkManager>(ctx.cfgMgr.configDir() / "cache");
   ctx.netManager->setCorsProxyUrl(ctx.appCfg.corsProxyUrl);
-  
-  ActivityLocationManager::getInstance().init(*ctx.netManager, ctx.cfgMgr.configDir() / "cache");
+  ctx.netManager->setHubConfig(ctx.appCfg.hubMode, ctx.appCfg.hubIp,
+                               ctx.appCfg.hubPort);
+#ifndef __EMSCRIPTEN__
+  ctx.netManager->waitForCacheLoad();
+  logStartupPhase("network manager ready");
+#endif
+
+  ActivityLocationManager::getInstance().init(*ctx.netManager,
+                                              ctx.cfgMgr.configDir() / "cache");
 
   ctx.prefixMgr.init();
   CitiesManager::getInstance().init();
 
   ctx.solarStore = std::make_shared<SolarDataStore>();
   ctx.auroraHistoryStore = std::make_shared<AuroraHistoryStore>();
+  ctx.auroraHistoryStore->setStoragePath(ctx.cfgMgr.configDir() / "cache" /
+                                         "aurora_history.json");
+  ctx.auroraHistoryStore->load();
   ctx.watchlistStore = std::make_shared<WatchlistStore>();
   ctx.rssStore = std::make_shared<RSSDataStore>();
   ctx.watchlistHitStore = std::make_shared<WatchlistHitStore>();
@@ -606,9 +579,22 @@ int main(int argc, char *argv[]) {
   ctx.callbookStore = std::make_shared<CallbookStore>();
   ctx.dstStore = std::make_shared<DstStore>();
   ctx.adifStore = std::make_shared<ADIFStore>();
+  ctx.lotwActivityStore = std::make_shared<LoTWActivityStore>();
+  ctx.clublogStore = std::make_shared<ClublogStore>();
   ctx.santaStore = std::make_shared<SantaStore>();
   ctx.rotatorStore = std::make_shared<RotatorDataStore>();
   ctx.rigStore = std::make_shared<RigDataStore>();
+  ctx.alertsStore = std::make_shared<AlertsStore>();
+  ctx.forecastStore = std::make_shared<ForecastStore>();
+  ctx.repeaterStore = std::make_shared<RepeaterStore>();
+  ctx.hurricaneStore = std::make_shared<HurricaneStore>();
+  ctx.marineStore = std::make_shared<MarineStore>();
+  ctx.winlinkStore = std::make_shared<WinlinkStore>();
+  ctx.greylineDXStore = std::make_shared<GreylineDXStore>();
+  ctx.auroraMapStore = std::make_shared<AuroraMapStore>();
+  ctx.calendarStore = std::make_shared<CalendarStore>();
+  ctx.calendarStore->setCachePath(ctx.cfgMgr.configDir() / "calendar_cache.json");
+  ctx.calendarStore->loadCache();
   ctx.state = std::make_shared<HamClockState>();
 
   ctx.state->deCallsign = ctx.appCfg.callsign;
@@ -626,31 +612,63 @@ int main(int argc, char *argv[]) {
   ctx.brightnessMgr->setBrightTime(ctx.appCfg.brightHour,
                                    ctx.appCfg.brightMinute);
 
-  if (ctx.watchlistStore->getAll().empty()) {
-    ctx.watchlistStore->add("K1ABC");
-    ctx.watchlistStore->add("W1AW");
-  }
+  for (const auto &call : ctx.appCfg.watchlist)
+    ctx.watchlistStore->add(call);
 
 #ifndef __EMSCRIPTEN__
+  ctx.frameCapture = std::make_unique<FrameCapture>();
+  if (headlessMode)
+    ctx.frameCapture->setMaxFps(30);
+  ctx.frameCapture->start();
+  ctx.updateChecker = std::make_unique<UpdateChecker>(*ctx.netManager);
+  ctx.updateChecker->fetch();
   ctx.webServer = std::make_unique<WebServer>(
       ctx.renderer, ctx.appCfg, *ctx.state, ctx.cfgMgr, ctx.displayPower,
       ctx.configReloadRequested, ctx.watchlistStore, ctx.solarStore,
+      ctx.contestStore, ctx.dxcStore, ctx.spotStore, ctx.cpuMonitor,
       DEFAULT_WEB_SERVER_PORT);
+  ctx.webServer->setFrameCapture(ctx.frameCapture.get());
+  ctx.webServer->setLiveWebEnabled(liveWebEnabled);
+  ctx.webServer->setNetworkManager(ctx.netManager.get());
+  ctx.webServer->setActivityStore(ctx.activityStore.get());
+  ctx.webServer->setRotationControl(&ctx.rotationCmd, &ctx.rotationCmdPane,
+                                    &ctx.rotationCmdWidget);
+  ctx.webServer->setMapReloadFlag(&ctx.mapUpdateRequested);
+  ctx.webServer->setMarineStore(ctx.marineStore);
   ctx.webServer->start();
 
   ctx.gpsProvider = std::make_unique<GPSProvider>(ctx.state.get(), ctx.appCfg);
   ctx.gpsProvider->start();
+
+  ctx.bmeProvider = std::make_unique<BME280Provider>(ctx.deWeatherStore);
+  ctx.bmeProvider->start();
+
+  ctx.ltr329Provider = std::make_unique<LTR329Provider>();
+  ctx.ltr329Provider->start();
+  if (ctx.appCfg.ltr329AutoDim && ctx.brightnessMgr) {
+    ctx.brightnessMgr->setLtr329Provider(ctx.ltr329Provider.get());
+    ctx.brightnessMgr->setLtr329AutoDim(true);
+  }
+  logStartupPhase("managers ready (entering main loop)");
 #endif
 
-  // Init Sound
-  SoundManager::getInstance().init();
+  // Audio device is opened lazily on first playAlarm() call.
+  // Use --no-audio to permanently suppress audio (e.g. displays with buzzers).
 
   // --- Main Loop ---
 #ifdef __EMSCRIPTEN__
-  emscripten_set_main_loop(main_tick, 0, 1);
+  emscripten_set_main_loop(main_tick, 10, 1);
 #else
   while (ctx.appRunning) {
+    static constexpr Uint32 kTargetFrameMs = 20; // 50fps event loop; render throttled internally
+    static Uint32 s_lastFrameMs = 0;
     main_tick();
+    Uint32 elapsed = SDL_GetTicks() - s_lastFrameMs;
+    if (!headlessMode && elapsed < kTargetFrameMs)
+      SDL_Delay(kTargetFrameMs - elapsed);
+    else if (headlessMode && elapsed < 10)
+      SDL_Delay(10 - elapsed);
+    s_lastFrameMs = SDL_GetTicks();
   }
 #endif
 
@@ -663,959 +681,6 @@ int main(int argc, char *argv[]) {
   return EXIT_SUCCESS;
 }
 
-// =========================================================================================
-// Implementation
-// =========================================================================================
-
-void AppContext::updateLayoutMetrics() {
-  SDL_GetWindowSize(window, &globalWinW, &globalWinH);
-  SDL_GetRendererOutputSize(renderer, &globalDrawW, &globalDrawH);
-
-  if (FIDELITY_MODE) {
-    float sw = static_cast<float>(globalDrawW) / LOGICAL_WIDTH;
-    float sh = static_cast<float>(globalDrawH) / LOGICAL_HEIGHT;
-    layScale = std::min(sw, sh);
-    int logicalW = static_cast<int>(globalDrawW / layScale);
-    int logicalH = static_cast<int>(globalDrawH / layScale);
-    int xSpace = logicalW - LOGICAL_WIDTH;
-    int ySpace = logicalH - LOGICAL_HEIGHT;
-
-    switch (alignMode) {
-    case AlignMode::Center:
-      layLogicalOffX = xSpace / 2;
-      layLogicalOffY = ySpace / 2;
-      break;
-    case AlignMode::Left:
-      layLogicalOffX = 0;
-      layLogicalOffY = 0;
-      break;
-    case AlignMode::Right:
-      layLogicalOffX = xSpace;
-      layLogicalOffY = ySpace / 2;
-      break;
-    }
-  } else {
-    layScale = 1.0f;
-    layLogicalOffX = 0;
-    layLogicalOffY = 0;
-  }
-}
-
-DashboardContext::DashboardContext(AppContext &ctx)
-    : fontMgr(), texMgr(), fontCatalog(fontMgr), debugOverlay(fontMgr),
-      satMgr(std::make_unique<SatelliteManager>(*ctx.netManager)) {
-  // Reset idle timer to now so the cursor-hide logic doesn't fire immediately
-  lastMouseMotionMs = SDL_GetTicks();
-  // Load font
-  if (!fontMgr.loadFromMemory(assets_font_ttf, assets_font_ttf_len,
-                              DEFAULT_FONT_SIZE)) {
-    std::fprintf(stderr, "Warning: text rendering disabled\n");
-  }
-  fontMgr.setCatalog(&fontCatalog);
-
-  // Compute render scale
-  int drawW, drawH;
-  SDL_GetRendererOutputSize(ctx.renderer, &drawW, &drawH);
-  float rs = static_cast<float>(drawH) / LOGICAL_HEIGHT;
-  fontMgr.setRenderScale(rs);
-
-  // Initializers
-  auto solarStore = ctx.solarStore;
-  auto watchlistStore = ctx.watchlistStore;
-  auto rssStore = ctx.rssStore;
-  auto watchlistHitStore = ctx.watchlistHitStore;
-  auto spotStore = ctx.spotStore;
-  auto activityStore = ctx.activityStore;
-  auto dxcStore = ctx.dxcStore;
-  auto bandStore = ctx.bandStore;
-  auto contestStore = ctx.contestStore;
-  auto moonStore = ctx.moonStore;
-  auto historyStore = ctx.historyStore;
-  auto deWeatherStore = ctx.deWeatherStore;
-  auto dxWeatherStore = ctx.dxWeatherStore;
-  auto callbookStore = ctx.callbookStore;
-  auto dstStore = ctx.dstStore;
-  auto adifStore = ctx.adifStore;
-  auto santaStore = ctx.santaStore;
-  auto rotatorStore = ctx.rotatorStore;
-  auto rigStore = ctx.rigStore;
-  auto state = ctx.state;
-  auto &netManager = *ctx.netManager;
-  auto &appCfg = ctx.appCfg;
-
-  auto auroraHistoryStore = ctx.auroraHistoryStore;
-  noaaProvider = std::make_unique<NOAAProvider>(
-      netManager, solarStore, auroraHistoryStore, state.get());
-  noaaProvider->fetch();
-
-  rssProvider = std::make_unique<RSSProvider>(netManager, rssStore);
-  rssProvider->fetch();
-
-  spotProvider = std::make_unique<LiveSpotProvider>(
-      netManager, spotStore, appCfg, state.get(), dxcStore);
-  spotProvider->fetch();
-
-#ifndef __EMSCRIPTEN__
-  rotatorService =
-      std::make_unique<RotatorService>(rotatorStore, appCfg, state.get());
-  rotatorService->start();
-  rigService = std::make_unique<RigService>(rigStore, appCfg, state.get());
-  rigService->start();
-#endif
-
-  satMgr->fetch();
-#ifndef __EMSCRIPTEN__
-  satMgr->setRotatorService(rotatorService.get());
-#endif
-  satMgr->setObserver(appCfg.lat, appCfg.lon);
-
-  activityProvider =
-      std::make_unique<ActivityProvider>(netManager, activityStore);
-  activityProvider->fetch();
-
-  dxcProvider = std::make_unique<DXClusterProvider>(
-      dxcStore, ctx.prefixMgr, watchlistStore, watchlistHitStore, state.get());
-#ifndef __EMSCRIPTEN__
-  dxcProvider->start(appCfg);
-#endif
-
-  rbnProvider =
-      std::make_unique<RBNProvider>(dxcStore, ctx.prefixMgr, state.get());
-#ifndef __EMSCRIPTEN__
-  rbnProvider->start(appCfg);
-#endif
-
-  bandProvider =
-      std::make_unique<BandConditionsProvider>(solarStore, bandStore);
-  bandProvider->update();
-
-  contestProvider = std::make_unique<ContestProvider>(netManager, contestStore);
-  contestProvider->fetch();
-
-  moonProvider = std::make_unique<MoonProvider>(netManager, moonStore);
-  moonProvider->update(appCfg.lat, appCfg.lon);
-
-  historyProvider = std::make_unique<HistoryProvider>(netManager, historyStore);
-  historyProvider->fetchFlux();
-  historyProvider->fetchSSN();
-  historyProvider->fetchKp();
-
-  deWeatherProvider =
-      std::make_unique<WeatherProvider>(netManager, deWeatherStore, 0);
-  deWeatherProvider->fetch(state->deLocation.lat, state->deLocation.lon);
-
-  dxWeatherProvider =
-      std::make_unique<WeatherProvider>(netManager, dxWeatherStore, 1);
-  dxWeatherProvider->fetch(state->dxLocation.lat, state->dxLocation.lon);
-
-  sdoProvider = std::make_unique<SDOProvider>(netManager);
-  drapProvider = std::make_unique<DRAPProvider>(netManager);
-  auroraProvider = std::make_shared<AuroraProvider>(netManager);
-
-  callbookProvider =
-      std::make_shared<CallbookProvider>(netManager, callbookStore);
-  callbookProvider->lookup("K1ABC");
-
-  dstProvider = std::make_unique<DstProvider>(netManager, dstStore);
-  dstProvider->fetch();
-
-  adifProvider = std::make_unique<ADIFProvider>(adifStore, ctx.prefixMgr);
-  adifProvider->fetch(ctx.cfgMgr.configDir() / "logs.adif");
-
-      mufRtProvider = std::make_unique<MufRtProvider>(netManager);
-      mufRtProvider->update();
-  
-      cloudProvider = std::make_unique<CloudProvider>(netManager);
-      cloudProvider->update();
-  
-      ionosondeProvider = std::make_unique<IonosondeProvider>(netManager);  ionosondeProvider->update();
-
-      asteroidProvider = std::make_unique<AsteroidProvider>(netManager);
-      asteroidProvider->update();
-  
-      beaconProvider = std::make_unique<BeaconProvider>();
-  
-      santaProvider = std::make_unique<SantaProvider>(santaStore);  santaProvider->update();
-
-  SDL_Color cyan = {0, 200, 255, 255};
-  timePanel =
-      std::make_unique<TimePanel>(0, 0, 0, 0, fontMgr, texMgr, appCfg.callsign);
-  timePanel->setCallColor(appCfg.callsignColor);
-  timePanel->setOnConfigChanged(
-      [&ctx, this](const std::string &call, SDL_Color color) {
-        ctx.appCfg.callsign = call;
-        ctx.appCfg.callsignColor = color;
-        ctx.cfgMgr.save(ctx.appCfg);
-      });
-
-  widgetSelector = std::make_unique<WidgetSelector>(fontMgr);
-
-  // Helper for pool
-  auto addToPool = [&](WidgetType type) {
-    switch (type) {
-    case WidgetType::SOLAR:
-      widgetPool[type] =
-          std::make_unique<SpaceWeatherPanel>(0, 0, 0, 0, fontMgr, solarStore);
-      break;
-    case WidgetType::DX_CLUSTER:
-#ifndef __EMSCRIPTEN__
-      widgetPool[type] = std::make_unique<DXClusterPanel>(
-          0, 0, 0, 0, fontMgr, dxcStore, rigService.get(), &appCfg);
-#else
-      widgetPool[type] = std::make_unique<DXClusterPanel>(
-          0, 0, 0, 0, fontMgr, dxcStore, nullptr, &appCfg);
-#endif
-      break;
-    case WidgetType::LIVE_SPOTS:
-      widgetPool[type] = std::make_unique<LiveSpotPanel>(
-          0, 0, 0, 0, fontMgr, *spotProvider, spotStore, appCfg, ctx.cfgMgr);
-      break;
-    case WidgetType::BAND_CONDITIONS:
-      widgetPool[type] =
-          std::make_unique<BandConditionsPanel>(0, 0, 0, 0, fontMgr, bandStore);
-      break;
-    case WidgetType::CONTESTS:
-      widgetPool[type] =
-          std::make_unique<ContestPanel>(0, 0, 0, 0, fontMgr, contestStore);
-      break;
-    case WidgetType::CALLBOOK:
-      widgetPool[type] =
-          std::make_unique<CallbookPanel>(0, 0, 0, 0, fontMgr, callbookStore);
-      break;
-    case WidgetType::DST_INDEX:
-      widgetPool[type] =
-          std::make_unique<DstPanel>(0, 0, 0, 0, fontMgr, dstStore);
-      break;
-    case WidgetType::WATCHLIST:
-      widgetPool[type] = std::make_unique<WatchlistPanel>(
-          0, 0, 0, 0, fontMgr, watchlistStore, watchlistHitStore);
-      break;
-    case WidgetType::EME_TOOL:
-      widgetPool[type] =
-          std::make_unique<EMEToolPanel>(0, 0, 0, 0, fontMgr, moonStore);
-      break;
-    case WidgetType::SANTA_TRACKER:
-      widgetPool[type] =
-          std::make_unique<SantaPanel>(0, 0, 0, 0, fontMgr, santaStore);
-      break;
-    case WidgetType::ON_THE_AIR: {
-      auto ontaPanel = std::make_unique<ONTAPanel>(
-          0, 0, 0, 0, fontMgr, *activityProvider, activityStore);
-      ontaPanel->setFilter(appCfg.ontaFilter);
-      ontaPanel->setOnFilterChanged([&ctx](const std::string &f) {
-        ctx.appCfg.ontaFilter = f;
-        ctx.cfgMgr.save(ctx.appCfg);
-      });
-      widgetPool[type] = std::move(ontaPanel);
-      break;
-    }
-    case WidgetType::DX_PEDITIONS:
-      widgetPool[type] = std::make_unique<DXPedPanel>(
-          0, 0, 0, 0, fontMgr, *activityProvider, activityStore);
-      break;
-    case WidgetType::GIMBAL:
-      widgetPool[type] =
-          std::make_unique<GimbalPanel>(0, 0, 0, 0, fontMgr, rotatorStore);
-      break;
-    case WidgetType::MOON:
-      widgetPool[type] = std::make_unique<MoonPanel>(
-          0, 0, 0, 0, fontMgr, texMgr, netManager, moonStore);
-      break;
-    case WidgetType::CLOCK_AUX:
-      widgetPool[type] = std::make_unique<ClockAuxPanel>(0, 0, 0, 0, fontMgr);
-      break;
-    case WidgetType::HISTORY_FLUX:
-      widgetPool[type] = std::make_unique<HistoryPanel>(
-          0, 0, 0, 0, fontMgr, texMgr, historyStore, "flux");
-      break;
-    case WidgetType::HISTORY_SSN:
-      widgetPool[type] = std::make_unique<HistoryPanel>(
-          0, 0, 0, 0, fontMgr, texMgr, historyStore, "ssn");
-      break;
-    case WidgetType::HISTORY_KP:
-      widgetPool[type] = std::make_unique<HistoryPanel>(
-          0, 0, 0, 0, fontMgr, texMgr, historyStore, "kp");
-      break;
-    case WidgetType::DRAP:
-      widgetPool[type] = std::make_unique<DRAPPanel>(0, 0, 0, 0, fontMgr,
-                                                     texMgr, *drapProvider);
-      break;
-    case WidgetType::AURORA:
-      widgetPool[type] = std::make_unique<AuroraPanel>(0, 0, 0, 0, fontMgr,
-                                                       texMgr, *auroraProvider);
-      break;
-    case WidgetType::AURORA_GRAPH:
-      widgetPool[type] = std::make_unique<AuroraGraphPanel>(0, 0, 0, 0, fontMgr,
-                                                            auroraHistoryStore);
-      break;
-    case WidgetType::ADIF:
-      widgetPool[type] =
-          std::make_unique<ADIFPanel>(0, 0, 0, 0, fontMgr, adifStore);
-      break;
-    case WidgetType::COUNTDOWN:
-      widgetPool[type] =
-          std::make_unique<CountdownPanel>(0, 0, 0, 0, fontMgr, appCfg);
-      break;
-    case WidgetType::DE_WEATHER:
-      widgetPool[type] = std::make_unique<WeatherPanel>(
-          0, 0, 0, 0, fontMgr, deWeatherStore, "DE Weather");
-      break;
-    case WidgetType::DX_WEATHER:
-      widgetPool[type] = std::make_unique<WeatherPanel>(
-          0, 0, 0, 0, fontMgr, dxWeatherStore, "DX Weather");
-      break;
-          case WidgetType::NCDXF:
-            widgetPool[type] = std::make_unique<BeaconPanel>(0, 0, 0, 0, fontMgr, *beaconProvider);
-            break;    case WidgetType::SDO:
-      widgetPool[type] =
-          std::make_unique<SDOPanel>(0, 0, 0, 0, fontMgr, texMgr, *sdoProvider);
-      break;
-    case WidgetType::CPU_TEMP:
-      widgetPool[type] = std::make_unique<CPUTempPanel>(
-          0, 0, 0, 0, fontMgr, ctx.cpuMonitor, appCfg.useMetric);
-      break;
-    case WidgetType::ASTEROID:
-      widgetPool[type] = std::make_unique<AsteroidPanel>(0, 0, 0, 0, fontMgr,
-                                                         *asteroidProvider);
-      break;
-    default:
-      widgetPool[type] = std::make_unique<PlaceholderWidget>(
-          0, 0, 0, 0, fontMgr, widgetTypeDisplayName(type), cyan);
-      break;
-    }
-  };
-
-  std::vector<WidgetType> allTypes = {
-      WidgetType::SOLAR,         WidgetType::DX_CLUSTER,
-      WidgetType::LIVE_SPOTS,    WidgetType::BAND_CONDITIONS,
-      WidgetType::CONTESTS,      WidgetType::ON_THE_AIR,
-      WidgetType::GIMBAL,        WidgetType::MOON,
-      WidgetType::CLOCK_AUX,     WidgetType::DX_PEDITIONS,
-      WidgetType::DE_WEATHER,    WidgetType::DX_WEATHER,
-      WidgetType::NCDXF,         WidgetType::SDO,
-      WidgetType::HISTORY_FLUX,  WidgetType::HISTORY_KP,
-      WidgetType::HISTORY_SSN,   WidgetType::DRAP,
-      WidgetType::AURORA,        WidgetType::AURORA_GRAPH,
-      WidgetType::ADIF,          WidgetType::COUNTDOWN,
-      WidgetType::CALLBOOK,      WidgetType::DST_INDEX,
-      WidgetType::WATCHLIST,     WidgetType::EME_TOOL,
-      WidgetType::SANTA_TRACKER, WidgetType::CPU_TEMP,
-      WidgetType::ASTEROID};
-  for (auto t : allTypes)
-    addToPool(t);
-
-  for (int i = 0; i < 4; ++i) {
-    panes.push_back(std::make_unique<PaneContainer>(
-        0, 0, 0, 0, WidgetType::SOLAR, fontMgr));
-    panes.back()->setWidgetFactory(
-        [&](WidgetType t) { return widgetPool[t].get(); });
-  }
-
-  panes[0]->setRotation(appCfg.pane1Rotation, appCfg.rotationIntervalS);
-  panes[1]->setRotation(appCfg.pane2Rotation, appCfg.rotationIntervalS);
-  panes[2]->setRotation(appCfg.pane3Rotation, appCfg.rotationIntervalS);
-  panes[3]->setRotation(appCfg.pane4Rotation, appCfg.rotationIntervalS);
-
-  auto onPaneSelectionRequested = [&, allTypes](int paneIdx, int mx, int my) {
-    (void)mx;
-    (void)my;
-    std::vector<WidgetType> available = allTypes;
-    if (paneIdx == 3) {
-      available = {WidgetType::NCDXF, WidgetType::SOLAR, WidgetType::DX_WEATHER,
-                   WidgetType::DE_WEATHER};
-    }
-    std::vector<WidgetType> current = panes[paneIdx]->getRotation();
-    std::vector<WidgetType> forbidden;
-    for (int i = 0; i < 4; ++i) {
-      if (i == paneIdx)
-        continue;
-      auto rot = panes[i]->getRotation();
-      forbidden.insert(forbidden.end(), rot.begin(), rot.end());
-    }
-    widgetSelector->show(
-        paneIdx, available, current, forbidden,
-        [&ctx, this](int idx, const std::vector<WidgetType> &finalSelection) {
-          panes[idx]->setRotation(finalSelection, ctx.appCfg.rotationIntervalS);
-          ctx.appCfg.pane1Rotation = panes[0]->getRotation();
-          ctx.appCfg.pane2Rotation = panes[1]->getRotation();
-          ctx.appCfg.pane3Rotation = panes[2]->getRotation();
-          ctx.appCfg.pane4Rotation = panes[3]->getRotation();
-          ctx.cfgMgr.save(ctx.appCfg);
-        });
-  };
-  for (int i = 0; i < 4; ++i) {
-    panes[i]->setOnSelectionRequested(onPaneSelectionRequested, i);
-  }
-
-  localPanel =
-      std::make_unique<LocalPanel>(0, 0, 0, 0, fontMgr, state, deWeatherStore);
-  dxSatPane = std::make_unique<DXSatPane>(0, 0, 0, 0, fontMgr, texMgr, state,
-                                          *satMgr, dxWeatherStore);
-  dxSatPane->setObserver(appCfg.lat, appCfg.lon);
-  dxSatPane->restoreState(appCfg.panelMode, appCfg.selectedSatellite);
-  dxSatPane->setMapTrackVisible(appCfg.showSatTrack);
-  dxSatPane->setOnModeChanged(
-      [&ctx](const std::string &mode, const std::string &satName) {
-        ctx.appCfg.panelMode = mode;
-        ctx.appCfg.selectedSatellite = satName;
-        ctx.cfgMgr.save(ctx.appCfg);
-      });
-  dxSatPane->setOnMapTrackToggle([&ctx](bool enabled) {
-    ctx.appCfg.showSatTrack = enabled;
-    ctx.cfgMgr.save(ctx.appCfg);
-  });
-
-  mapArea = std::make_unique<MapWidget>(0, 0, 0, 0, texMgr, fontMgr, netManager,
-                                        state, appCfg);
-  mapArea->setOnConfigChanged([&ctx] { ctx.cfgMgr.save(ctx.appCfg); });
-  mapArea->setSpotStore(spotStore);
-  mapArea->setDXClusterStore(dxcStore);
-  mapArea->setADIFStore(adifStore);
-  mapArea->setMufRtProvider(mufRtProvider.get());
-  mapArea->setCloudProvider(cloudProvider.get());
-  mapArea->setBeaconProvider(beaconProvider.get());
-  mapArea->setAuroraStore(auroraHistoryStore);
-  mapArea->setIonosondeProvider(ionosondeProvider.get());
-  mapArea->setSolarDataStore(ctx.solarStore.get());
-      mapArea->setActivityStore(ctx.activityStore);
-  
-      std::vector<PaneContainer *> panePtrs;
-      for (const auto &p : panes)
-        panePtrs.push_back(p.get());
-      mapArea->setPanes(panePtrs);
-  
-      // NOAAProvider seems to populate solar data?  // Let's check main.cpp earlier.
-
-  rssBanner = std::make_unique<RSSBanner>(139, 412, 660, 68, fontMgr, rssStore);
-  rssBanner->setEnabled(appCfg.rssEnabled);
-  if (!appCfg.rssEnabled)
-    rssProvider->setEnabled(false);
-
-  // Now that rssBanner and rssProvider exist, extend the MapWidget config
-  // callback to propagate rssEnabled changes to both.
-  mapArea->setOnConfigChanged([&ctx, &dash = *this]() {
-    ctx.cfgMgr.save(ctx.appCfg);
-    if (dash.rssBanner)
-      dash.rssBanner->setEnabled(ctx.appCfg.rssEnabled);
-    if (dash.rssProvider)
-      dash.rssProvider->setEnabled(ctx.appCfg.rssEnabled);
-  });
-
-  // Layout
-  if (FIDELITY_MODE)
-    layout.setFidelityMode(true);
-  layout.addWidget(Zone::TopBar, timePanel.get(), 2.0f);
-  layout.addWidget(Zone::TopBar, panes[0].get(), 1.5f);
-  layout.addWidget(Zone::TopBar, panes[1].get(), 1.5f);
-  layout.addWidget(Zone::TopBar, panes[2].get(), 1.5f);
-  layout.addWidget(Zone::TopBar, panes[3].get(), 0.6f);
-  layout.addWidget(Zone::SidePanel, localPanel.get());
-  layout.addWidget(Zone::SidePanel, dxSatPane.get());
-  layout.addWidget(Zone::MainStage, mapArea.get());
-
-  // Apply Theme
-
-  for (auto const &[type, widget] : widgetPool) {
-    if (widget) {
-      widget->setTheme(appCfg.theme);
-      widget->setMetric(appCfg.useMetric);
-    }
-  }
-  timePanel->setTheme(appCfg.theme);
-  timePanel->setMetric(appCfg.useMetric);
-  localPanel->setTheme(appCfg.theme);
-  localPanel->setMetric(appCfg.useMetric);
-  dxSatPane->setTheme(appCfg.theme);
-  dxSatPane->setMetric(appCfg.useMetric);
-  mapArea->setTheme(appCfg.theme);
-  mapArea->setMetric(appCfg.useMetric);
-  rssBanner->setTheme(appCfg.theme);
-  rssBanner->setMetric(appCfg.useMetric);
-  widgetSelector->setTheme(appCfg.theme);
-  widgetSelector->setMetric(appCfg.useMetric);
-  for (auto &p : panes) {
-    p->setTheme(appCfg.theme);
-    p->setMetric(appCfg.useMetric);
-  }
-
-  texMgr.setLowMemCallback([this]() {
-    LOG_W("Main", "Low memory signal: flushing FontManager cache");
-    fontMgr.clearCache();
-  });
-
-  // Populate widgets/eventWidgets vector
-  widgets = {timePanel.get(),     panes[0].get(), panes[1].get(),
-             panes[2].get(),      panes[3].get(), localPanel.get(),
-             dxSatPane.get(),     mapArea.get(),  rssBanner.get(),
-             widgetSelector.get()};
-
-  eventWidgets = {widgetSelector.get(), timePanel.get(), panes[0].get(),
-                  panes[1].get(),       panes[2].get(),  panes[3].get(),
-                  localPanel.get(),     dxSatPane.get(), mapArea.get(),
-                  rssBanner.get()};
-
-  lastFetchMs = SDL_GetTicks();
-  lastFpsUpdate = SDL_GetTicks();
-  frames = 0;
-
-  // Initial layout calculation
-  fontCatalog.recalculate(LOGICAL_WIDTH, LOGICAL_HEIGHT);
-  layout.recalculate(LOGICAL_WIDTH, LOGICAL_HEIGHT, ctx.layLogicalOffX,
-                     ctx.layLogicalOffY);
-  rssBanner->onResize(139 + ctx.layLogicalOffX, 412 + ctx.layLogicalOffY, 660,
-                      68);
-}
-
-void DashboardContext::update(AppContext &ctx) {
-  auto &appCfg = ctx.appCfg;
-
-  ctx.updateLayoutMetrics();
-
-  Uint32 now = SDL_GetTicks();
-
-  // Background refresh every 15 minutes
-  if (now - lastFetchMs > 15 * 60 * 1000) {
-    noaaProvider->fetch();
-    rssProvider->fetch();
-    spotProvider->fetch();
-    satMgr->fetch();
-    activityProvider->fetch();
-    bandProvider->update();
-    contestProvider->fetch();
-    moonProvider->update(appCfg.lat, appCfg.lon);
-    deWeatherProvider->fetch(ctx.state->deLocation.lat,
-                             ctx.state->deLocation.lon);
-    dxWeatherProvider->fetch(ctx.state->dxLocation.lat,
-                             ctx.state->dxLocation.lon);
-    historyProvider->fetchFlux();
-    historyProvider->fetchSSN();
-    historyProvider->fetchKp();
-    adifProvider->fetch(ctx.cfgMgr.configDir() / "logs.adif");
-    mufRtProvider->update();
-    ionosondeProvider->update();
-    asteroidProvider->update();
-    lastFetchMs = now;
-  }
-
-  SDL_Event event;
-  while (SDL_PollEvent(&event)) {
-    if (event.type == SDL_MOUSEMOTION || event.type == SDL_MOUSEBUTTONDOWN ||
-        event.type == SDL_MOUSEBUTTONUP || event.type == SDL_FINGERDOWN ||
-        event.type == SDL_FINGERMOTION) {
-      lastMouseMotionMs = SDL_GetTicks();
-      if (!cursorVisible) {
-        SDL_ShowCursor(SDL_ENABLE);
-        cursorVisible = true;
-      }
-    }
-
-    switch (event.type) {
-    case SDL_QUIT:
-      ctx.appRunning = false;
-      return;
-    case SDL_KEYDOWN: {
-      bool consumed = false;
-      Widget *activeModal = nullptr;
-      for (auto *w : eventWidgets) {
-        if (w->isModalActive()) {
-          activeModal = w;
-          break;
-        }
-      }
-      if (activeModal) {
-        consumed =
-            activeModal->onKeyDown(event.key.keysym.sym, event.key.keysym.mod);
-      } else {
-        for (auto *w : eventWidgets) {
-          if (w->onKeyDown(event.key.keysym.sym, event.key.keysym.mod)) {
-            consumed = true;
-            break;
-          }
-        }
-      }
-      if (!consumed) {
-        if (event.key.keysym.sym == SDLK_q &&
-            (event.key.keysym.mod & KMOD_CTRL)) {
-          ctx.appRunning = false;
-        }
-      }
-      break;
-    }
-    case SDL_FINGERDOWN:
-    case SDL_MOUSEBUTTONDOWN:
-      lastMouseMotionMs = SDL_GetTicks();
-      if (!cursorVisible) {
-        SDL_ShowCursor(SDL_ENABLE);
-        cursorVisible = true;
-        if (appCfg.preventSleep)
-          preventRPiSleep(true, ctx.displayPower.get());
-      }
-      break;
-    case SDL_WINDOWEVENT:
-      if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
-        ctx.updateLayoutMetrics();
-        {
-          float ns = static_cast<float>(ctx.globalDrawH) / LOGICAL_HEIGHT;
-          float old = fontMgr.renderScale();
-          if (ns > 0.5f && std::fabs(ns - old) / old > 0.05f) {
-            fontMgr.setRenderScale(ns);
-            // Recalculate UI
-            fontMgr.clearCache();
-            fontCatalog.recalculate(LOGICAL_WIDTH, LOGICAL_HEIGHT);
-            layout.recalculate(LOGICAL_WIDTH, LOGICAL_HEIGHT,
-                               ctx.layLogicalOffX, ctx.layLogicalOffY);
-            rssBanner->onResize(139 + ctx.layLogicalOffX,
-                                412 + ctx.layLogicalOffY, 660, 68);
-          }
-          lastResizeMs = SDL_GetTicks();
-        }
-        if (!FIDELITY_MODE) {
-          fontCatalog.recalculate(event.window.data1, event.window.data2);
-          layout.recalculate(event.window.data1, event.window.data2);
-        }
-        render(ctx); // renderFrame
-      } else if (event.window.event == SDL_WINDOWEVENT_EXPOSED) {
-        render(ctx);
-      }
-      break;
-    default:
-      // Handle custom application events
-      if (event.type >= AE_BASE_EVENT) {
-        switch (event.type - AE_BASE_EVENT) {
-        case AE_SATELLITE_TRACK_READY: {
-          auto *track =
-              static_cast<std::vector<GroundTrackPoint> *>(event.user.data1);
-          if (track && ctx.dashboard && ctx.dashboard->mapArea) {
-            ctx.dashboard->mapArea->onSatTrackReady(*track);
-          }
-          delete track; // Free the memory allocated by the worker thread
-          break;
-        }
-        case AE_RSS_DATA_READY: {
-          int feed_idx = event.user.code;
-          auto *headlines =
-              static_cast<std::vector<std::string> *>(event.user.data1);
-          if (headlines && feed_idx >= 0 && feed_idx < 3) {
-            rssHeadlines[feed_idx] = std::move(*headlines);
-            rssDataDirty = true;
-          }
-          delete headlines;
-          break;
-        }
-        case AE_SOLAR_DATA_READY: {
-          auto *update = static_cast<SolarData *>(event.user.data1);
-          if (update && ctx.solarStore) {
-            auto data = ctx.solarStore->get();
-            switch (static_cast<NOAAProvider::UpdateType>(event.user.code)) {
-            case NOAAProvider::UpdateType::KIndex:
-              data.k_index = update->k_index;
-              data.a_index = update->a_index;
-              data.noaa_g_scale = update->noaa_g_scale;
-              data.last_updated = update->last_updated;
-              data.valid = true;
-              break;
-            case NOAAProvider::UpdateType::SFI:
-              data.sfi = update->sfi;
-              data.valid = true;
-              break;
-            case NOAAProvider::UpdateType::SN:
-              data.sunspot_number = update->sunspot_number;
-              data.valid = true;
-              break;
-            case NOAAProvider::UpdateType::Plasma:
-              data.solar_wind_speed = update->solar_wind_speed;
-              data.solar_wind_density = update->solar_wind_density;
-              break;
-            case NOAAProvider::UpdateType::Mag:
-              data.bt = update->bt;
-              data.bz = update->bz;
-              break;
-            case NOAAProvider::UpdateType::DST:
-              data.dst = update->dst;
-              break;
-            case NOAAProvider::UpdateType::Aurora:
-              data.aurora = update->aurora;
-              break;
-            case NOAAProvider::UpdateType::DRAP:
-              data.drap = update->drap;
-              break;
-            case NOAAProvider::UpdateType::XRay:
-              data.xray_flux = update->xray_flux;
-              data.noaa_r_scale = update->noaa_r_scale;
-              break;
-            case NOAAProvider::UpdateType::ProtonFlux:
-              data.proton_flux = update->proton_flux;
-              data.noaa_s_scale = update->noaa_s_scale;
-              break;
-            }
-            ctx.solarStore->set(data);
-          }
-          delete update;
-          break;
-        }
-        case AE_AURORA_DATA_READY: {
-          float percent = *(static_cast<float *>(event.user.data1));
-          if (ctx.auroraHistoryStore) {
-            ctx.auroraHistoryStore->addPoint(percent);
-          }
-          delete static_cast<float *>(event.user.data1);
-          break;
-        }
-        case AE_ACTIVITY_DATA_READY: {
-          auto *update = static_cast<ActivityData *>(event.user.data1);
-          if (update && ctx.activityStore) {
-            auto data = ctx.activityStore->get();
-            switch (
-                static_cast<ActivityProvider::UpdateType>(event.user.code)) {
-            case ActivityProvider::UpdateType::DXPeds:
-              data.dxpeds = std::move(update->dxpeds);
-              break;
-            case ActivityProvider::UpdateType::POTA: {
-              auto it = std::remove_if(
-                  data.ontaSpots.begin(), data.ontaSpots.end(),
-                  [](const ONTASpot &s) { return s.program == "POTA"; });
-              data.ontaSpots.erase(it, data.ontaSpots.end());
-              data.ontaSpots.insert(data.ontaSpots.end(),
-                                    update->ontaSpots.begin(),
-                                    update->ontaSpots.end());
-              break;
-            }
-            case ActivityProvider::UpdateType::SOTA: {
-              auto it = std::remove_if(
-                  data.ontaSpots.begin(), data.ontaSpots.end(),
-                  [](const ONTASpot &s) { return s.program == "SOTA"; });
-              data.ontaSpots.erase(it, data.ontaSpots.end());
-              data.ontaSpots.insert(data.ontaSpots.end(),
-                                    update->ontaSpots.begin(),
-                                    update->ontaSpots.end());
-              break;
-            }
-            }
-            data.lastUpdated = std::chrono::system_clock::now();
-            data.valid = true;
-            ctx.activityStore->set(data);
-          }
-          delete update;
-          break;
-        }
-        case AE_WEATHER_DATA_READY: {
-          auto *update = static_cast<WeatherData *>(event.user.data1);
-          int id = event.user.code;
-          if (update) {
-            if (id == 0 && ctx.deWeatherStore) {
-              ctx.deWeatherStore->update(*update);
-            } else if (id == 1 && ctx.dxWeatherStore) {
-              ctx.dxWeatherStore->update(*update);
-            }
-          }
-          delete update;
-          break;
-        }
-        case AE_CONTEST_DATA_READY: {
-          auto *update = static_cast<ContestData *>(event.user.data1);
-          if (update && ctx.contestStore) {
-            ctx.contestStore->update(*update);
-          }
-          delete update;
-          break;
-        }
-                  case AE_HISTORY_DATA_READY: {
-                    auto *update = static_cast<HistorySeries *>(event.user.data1);
-                    if (update && ctx.historyStore) {
-                      ctx.historyStore->update(update->name, *update);
-                    }
-                    delete update;
-                    break;
-                  }
-                  case AE_PROP_DATA_READY: {
-                    auto *grid = static_cast<std::vector<float> *>(event.user.data1);
-                    if (grid && ctx.dashboard && ctx.dashboard->mapArea) {
-                      ctx.dashboard->mapArea->onPropDataReady(
-                          static_cast<PropOverlayType>(event.user.code), *grid);
-                    }
-                    delete grid;
-                    break;
-                  }
-                  }      }
-      break;
-    }
-
-    // Dispatch other events
-    if (event.type == SDL_MOUSEMOTION || event.type == SDL_MOUSEBUTTONUP ||
-        event.type == SDL_MOUSEWHEEL) {
-      // ... logic from main ...
-      // MOUSEMOTION
-      if (event.type == SDL_MOUSEMOTION) {
-        int mx = event.motion.x, my = event.motion.y;
-        if (FIDELITY_MODE) {
-          float pixX = event.motion.x * static_cast<float>(ctx.globalDrawW) /
-                       ctx.globalWinW;
-          float pixY = event.motion.y * static_cast<float>(ctx.globalDrawH) /
-                       ctx.globalWinH;
-          mx = static_cast<int>(pixX / ctx.layScale);
-          my = static_cast<int>(pixY / ctx.layScale);
-        }
-        Widget *activeModal = nullptr;
-        for (auto *w : eventWidgets)
-          if (w->isModalActive()) {
-            activeModal = w;
-            break;
-          }
-        if (activeModal)
-          activeModal->onMouseMove(mx, my);
-        else
-          for (auto *w : eventWidgets)
-            w->onMouseMove(mx, my);
-      }
-      // MOUSEBUTTONUP
-      else if (event.type == SDL_MOUSEBUTTONUP) {
-        if (event.button.button == SDL_BUTTON_LEFT) {
-          int mx = event.button.x, my = event.button.y;
-          if (FIDELITY_MODE) {
-            float pixX = event.button.x * static_cast<float>(ctx.globalDrawW) /
-                         ctx.globalWinW;
-            float pixY = event.button.y * static_cast<float>(ctx.globalDrawH) /
-                         ctx.globalWinH;
-            mx = static_cast<int>(pixX / ctx.layScale);
-            my = static_cast<int>(pixY / ctx.layScale);
-          }
-          Widget *activeModal = nullptr;
-          for (auto *w : eventWidgets)
-            if (w->isModalActive()) {
-              activeModal = w;
-              break;
-            }
-          if (activeModal)
-            activeModal->onMouseUp(mx, my, SDL_GetModState());
-          else
-            for (auto *w : eventWidgets)
-              if (w->onMouseUp(mx, my, SDL_GetModState()))
-                break;
-        }
-      }
-      // MOUSEWHEEL
-      else if (event.type == SDL_MOUSEWHEEL) {
-        int scrollY = event.wheel.y;
-#if SDL_VERSION_ATLEAST(2, 0, 18)
-        if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED)
-          scrollY = -scrollY;
-#endif
-        for (auto *w : eventWidgets)
-          if (w->onMouseWheel(scrollY))
-            break;
-      }
-    }
-  }
-
-  // After event loop, process any aggregated data
-  if (rssDataDirty) {
-    RSSData data;
-    for (int i = 0; i < 3; ++i) {
-      data.headlines.insert(data.headlines.end(), rssHeadlines[i].begin(),
-                            rssHeadlines[i].end());
-    }
-    if (data.headlines.empty()) {
-      data.headlines = {
-          "HamClock-Next: A modern amateur radio dashboard",
-          "Welcome to HamClock -- real-time propagation and space weather",
-      };
-    }
-    data.lastUpdated = std::chrono::system_clock::now();
-    data.valid = true;
-    ctx.rssStore->set(data);
-    rssDataDirty = false;
-  }
-
-  if (timePanel->isSetupRequested()) {
-    timePanel->clearSetupRequest();
-    ctx.activeSetup = AppContext::SetupMode::Main;
-    return; // Next main_tick will switch
-  }
-
-  // Check DXCluster setup
-  DXClusterPanel *dxc =
-      dynamic_cast<DXClusterPanel *>(widgetPool[WidgetType::DX_CLUSTER].get());
-  if (dxc && dxc->isSetupRequested()) {
-    dxc->clearSetupRequest();
-    ctx.activeSetup = AppContext::SetupMode::DXCluster;
-    return;
-  }
-
-  mapArea->setPredictor(dxSatPane->activePredictor());
-  auto *gimbal =
-      dynamic_cast<GimbalPanel *>(widgetPool[WidgetType::GIMBAL].get());
-  if (gimbal) {
-    gimbal->setPredictor(dxSatPane->activePredictor());
-    gimbal->setObserver(appCfg.lat, appCfg.lon);
-  }
-
-  // Recalculate UI call logic
-  if (lastResizeMs && (SDL_GetTicks() - lastResizeMs > 200)) {
-    lastResizeMs = 0;
-    int dw, dh;
-    SDL_GetRendererOutputSize(ctx.renderer, &dw, &dh);
-    float ns = static_cast<float>(dh) / LOGICAL_HEIGHT;
-    if (ns > 0.5f && std::fabs(ns - fontMgr.renderScale()) > 0.01f) {
-      fontMgr.setRenderScale(ns);
-      fontMgr.clearCache();
-      fontCatalog.recalculate(LOGICAL_WIDTH, LOGICAL_HEIGHT);
-      layout.recalculate(LOGICAL_WIDTH, LOGICAL_HEIGHT, ctx.layLogicalOffX,
-                         ctx.layLogicalOffY);
-      rssBanner->onResize(139 + ctx.layLogicalOffX, 412 + ctx.layLogicalOffY,
-                          660, 68);
-    }
-  }
-
-#ifndef __EMSCRIPTEN__
-  if (cursorVisible && (SDL_GetTicks() - lastMouseMotionMs > 10000)) {
-    SDL_ShowCursor(SDL_DISABLE);
-    cursorVisible = false;
-  }
-#endif
-
-  if (appCfg.preventSleep && (now - lastSleepAssert > 30000)) {
-    preventRPiSleep(true);
-    lastSleepAssert = now;
-  }
-
-  for (auto *w : widgets)
-    w->update();
-  // satMgr->update(); // Deprecated: Auto-tracking handled by RotatorService
-  ctx.brightnessMgr->update();
-}
-
-void DashboardContext::render(AppContext &ctx) {
-  SDL_SetRenderDrawColor(ctx.renderer, 0, 0, 0, 255);
-  SDL_RenderClear(ctx.renderer);
-
-  if (FIDELITY_MODE) {
-    SDL_RenderSetViewport(ctx.renderer, nullptr);
-    SDL_RenderSetScale(ctx.renderer, ctx.layScale, ctx.layScale);
-  }
-
-  Widget *activeModal = nullptr;
-  for (auto *w : widgets) {
-    if (w->isModalActive())
-      activeModal = w;
-    SDL_Rect clip = w->getRect();
-    SDL_RenderSetClipRect(ctx.renderer, &clip);
-    w->render(ctx.renderer);
-  }
-  SDL_RenderSetClipRect(ctx.renderer, nullptr);
-
-  if (activeModal) {
-    SDL_SetRenderDrawBlendMode(ctx.renderer, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderDrawColor(ctx.renderer, 0, 0, 0, 150);
-    SDL_Rect full = {0, 0, LOGICAL_WIDTH, LOGICAL_HEIGHT};
-    SDL_RenderFillRect(ctx.renderer, &full);
-    activeModal->renderModal(ctx.renderer);
-  }
-
-  SDL_RenderPresent(ctx.renderer);
-  if (FIDELITY_MODE) {
-    SDL_RenderSetScale(ctx.renderer, 1.0f, 1.0f);
-  }
-}
 
 void main_tick() {
   if (!g_app)
@@ -1633,9 +698,23 @@ void main_tick() {
 #endif
 
   if (ctx.activeSetup != AppContext::SetupMode::None) {
-    // Destroy dashboard if needed
-    if (ctx.dashboard)
+    // Destroy dashboard if needed — null WebServer's raw aliases first to
+    // prevent heap-use-after-free in in-flight HTTP handlers (same guard as
+    // the config-reload path below).
+    if (ctx.dashboard) {
+#ifndef __EMSCRIPTEN__
+      if (ctx.webServer) {
+        ctx.webServer->setPanes(nullptr);
+        ctx.webServer->setTimePanel(nullptr);
+        ctx.webServer->setRssBanner(nullptr);
+        ctx.webServer->setSatelliteManager(nullptr);
+        ctx.webServer->setRotatorService(nullptr);
+        ctx.webServer->setStopwatch(nullptr);
+        ctx.webServer->setADIFProvider(nullptr);
+      }
+#endif
       ctx.dashboard.reset();
+    }
 
     ctx.updateLayoutMetrics();
 
@@ -1644,33 +723,59 @@ void main_tick() {
       auto setupFontMgr = std::make_unique<FontManager>();
       setupFontMgr->loadFromMemory(assets_font_ttf, assets_font_ttf_len,
                                    DEFAULT_FONT_SIZE);
+#ifndef __EMSCRIPTEN__
+      if (!ctx.appCfg.fontPath.empty()) {
+        if (!setupFontMgr->loadFromFile(ctx.appCfg.fontPath, DEFAULT_FONT_SIZE))
+          setupFontMgr->loadFromMemory(assets_font_ttf, assets_font_ttf_len,
+                                       DEFAULT_FONT_SIZE);
+      }
+#endif
       if (FIDELITY_MODE)
         setupFontMgr->setRenderScale(ctx.layScale);
+
+      ctx.setupCatalog = std::make_unique<FontCatalog>(*setupFontMgr);
+      setupFontMgr->setCatalog(ctx.setupCatalog.get());
+      ctx.setupCatalog->recalculate(LOGICAL_WIDTH, LOGICAL_HEIGHT);
 
       ctx.setupFontMgr = std::move(setupFontMgr);
 
       int setupW = LOGICAL_WIDTH;
       int setupH = LOGICAL_HEIGHT;
-      int setupX = 0;
-      int setupY = 0;
+      int setupX = ctx.layLogicalOffX;
+      int setupY = ctx.layLogicalOffY;
 
       if (ctx.activeSetup == AppContext::SetupMode::Main) {
         auto s = std::make_unique<SetupScreen>(setupX, setupY, setupW, setupH,
                                                *ctx.setupFontMgr,
-                                               *ctx.brightnessMgr);
+                                               *ctx.brightnessMgr,
+                                               ctx.displayPower);
         s->setConfig(ctx.appCfg);
-        ctx.setupWidget = std::move(s);
-      } else if (ctx.activeSetup == AppContext::SetupMode::DXCluster) {
-        auto s = std::make_unique<DXClusterSetup>(setupX, setupY, setupW,
-                                                  setupH, *ctx.setupFontMgr);
-        s->setConfig(ctx.appCfg);
+        if (ctx.startOnUpdateTab) {
+          s->setStartTab(SetupScreen::Tab::Update);
+          ctx.startOnUpdateTab = false;
+        } else if (ctx.startOnServicesTab) {
+          s->setStartTab(SetupScreen::Tab::Services);
+          ctx.startOnServicesTab = false;
+        }
+#ifndef __EMSCRIPTEN__
+        if (ctx.webServer && ctx.webServer->isLiveWebEnabled()) {
+          std::string url = "Live Web Control: http://" + NetworkManager::getLocalIP() + ":" + std::to_string(HamClock::DEFAULT_WEB_SERVER_PORT);
+          s->setLiveWebUrl(url);
+        }
+        if (ctx.updateChecker)
+          s->setUpdateChecker(ctx.updateChecker.get());
+#endif
         ctx.setupWidget = std::move(s);
       }
+#ifndef __ANDROID__
       SDL_StartTextInput();
+#endif
     }
 
     // Logic
     bool setupDone = false;
+    static float setupFingerScrollAccum = 0.0f;
+    static bool setupFingerWasScrolling = false;
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
       if (event.type == SDL_QUIT) {
@@ -1688,21 +793,97 @@ void main_tick() {
                                      event.key.keysym.mod);
         else if (event.type == SDL_TEXTINPUT)
           ctx.setupWidget->onTextInput(event.text.text);
-        else if (event.type == SDL_MOUSEBUTTONUP) {
-          int smx = event.button.x, smy = event.button.y;
-          if (FIDELITY_MODE) {
-            float pixX = event.button.x * static_cast<float>(ctx.globalDrawW) /
+        else if (event.type == SDL_MOUSEBUTTONDOWN) {
+          if (event.button.which == SDL_TOUCH_MOUSEID && setupFingerWasScrolling)
+            ; // suppress: touch gesture was a scroll, not a tap
+          else {
+            int smx = event.button.x, smy = event.button.y;
+            if (FIDELITY_MODE && event.button.windowID != 0) {
+              float pixX = event.button.x * static_cast<float>(ctx.globalDrawW) /
+                           ctx.globalWinW;
+              float pixY = event.button.y * static_cast<float>(ctx.globalDrawH) /
+                           ctx.globalWinH;
+              smx = static_cast<int>(pixX / ctx.layScale);
+              smy = static_cast<int>(pixY / ctx.layScale);
+            }
+            ctx.setupWidget->onMouseDown(smx, smy, SDL_GetModState(),
+                                         event.button.clicks);
+          }
+        } else if (event.type == SDL_MOUSEBUTTONUP) {
+          if (!(event.button.which == SDL_TOUCH_MOUSEID && setupFingerWasScrolling)) {
+            int smx = event.button.x, smy = event.button.y;
+            if (FIDELITY_MODE && event.button.windowID != 0) {
+              float pixX = event.button.x * static_cast<float>(ctx.globalDrawW) /
+                           ctx.globalWinW;
+              float pixY = event.button.y * static_cast<float>(ctx.globalDrawH) /
+                           ctx.globalWinH;
+              smx = static_cast<int>(pixX / ctx.layScale);
+              smy = static_cast<int>(pixY / ctx.layScale);
+            }
+            ctx.setupWidget->onMouseUp(smx, smy, SDL_GetModState(),
+                                       event.button.clicks);
+          }
+        } else if (event.type == SDL_MOUSEMOTION) {
+          int smx = event.motion.x, smy = event.motion.y;
+          if (FIDELITY_MODE && event.motion.windowID != 0) {
+            float pixX = event.motion.x * static_cast<float>(ctx.globalDrawW) /
                          ctx.globalWinW;
-            float pixY = event.button.y * static_cast<float>(ctx.globalDrawH) /
+            float pixY = event.motion.y * static_cast<float>(ctx.globalDrawH) /
                          ctx.globalWinH;
             smx = static_cast<int>(pixX / ctx.layScale);
             smy = static_cast<int>(pixY / ctx.layScale);
           }
-          ctx.setupWidget->onMouseUp(smx, smy, SDL_GetModState());
+          ctx.setupWidget->onMouseMove(smx, smy);
+        } else if (event.type == SDL_MOUSEWHEEL) {
+          int scrollY = event.wheel.y;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+          if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED)
+            scrollY = -scrollY;
+#endif
+          ctx.setupWidget->onMouseWheel(scrollY);
+        } else if (event.type == SDL_FINGERDOWN) {
+          setupFingerScrollAccum = 0.0f;
+          setupFingerWasScrolling = false;
+        } else if (event.type == SDL_FINGERMOTION) {
+          static constexpr float kScrollStep = 0.04f;
+          setupFingerScrollAccum += event.tfinger.dy;
+          while (setupFingerScrollAccum <= -kScrollStep) {
+            setupFingerScrollAccum += kScrollStep;
+            setupFingerWasScrolling = true;
+            ctx.setupWidget->onMouseWheel(-1);
+          }
+          while (setupFingerScrollAccum >= kScrollStep) {
+            setupFingerScrollAccum -= kScrollStep;
+            setupFingerWasScrolling = true;
+            ctx.setupWidget->onMouseWheel(1);
+          }
         } else if (event.type == SDL_WINDOWEVENT &&
                    event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
           ctx.updateLayoutMetrics();
-          ctx.setupWidget->onResize(0, 0, LOGICAL_WIDTH, LOGICAL_HEIGHT);
+          if (ctx.setupFontMgr) {
+            ctx.setupFontMgr->setRenderScale(ctx.layScale);
+            ctx.setupFontMgr->clearCache();
+          }
+          if (ctx.setupCatalog) {
+            ctx.setupCatalog->recalculate(LOGICAL_WIDTH, LOGICAL_HEIGHT);
+          }
+          ctx.setupWidget->onResize(ctx.layLogicalOffX, ctx.layLogicalOffY,
+                                    LOGICAL_WIDTH, LOGICAL_HEIGHT);
+        } else if (event.type >= AE_BASE_EVENT) {
+          switch (event.type - AE_BASE_EVENT) {
+            case AE_TOUCH: {
+              int mx = static_cast<int>(reinterpret_cast<intptr_t>(event.user.data1));
+              int my = static_cast<int>(reinterpret_cast<intptr_t>(event.user.data2));
+              ctx.setupWidget->onMouseDown(mx, my, 0, 1);
+              ctx.setupWidget->onMouseUp(mx, my, 0, 1);
+              break;
+            }
+            case AE_WHEEL: {
+              int dy = static_cast<int>(reinterpret_cast<intptr_t>(event.user.data1));
+              ctx.setupWidget->onMouseWheel(dy);
+              break;
+            }
+          }
         }
       }
     }
@@ -1717,6 +898,10 @@ void main_tick() {
       SDL_RenderSetScale(ctx.renderer, ctx.layScale, ctx.layScale);
     }
     ctx.setupWidget->render(ctx.renderer);
+#ifndef __EMSCRIPTEN__
+    if (ctx.frameCapture)
+      ctx.frameCapture->capture(ctx.renderer);
+#endif
     SDL_RenderPresent(ctx.renderer);
     if (FIDELITY_MODE) {
       SDL_RenderSetScale(ctx.renderer, 1.0f, 1.0f);
@@ -1726,9 +911,6 @@ void main_tick() {
     if (ctx.activeSetup == AppContext::SetupMode::Main) {
       if (static_cast<SetupScreen *>(ctx.setupWidget.get())->isComplete())
         setupDone = true;
-    } else if (ctx.activeSetup == AppContext::SetupMode::DXCluster) {
-      if (static_cast<DXClusterSetup *>(ctx.setupWidget.get())->isComplete())
-        setupDone = true;
     }
 
     if (setupDone) {
@@ -1736,28 +918,131 @@ void main_tick() {
       // Save logic
       if (ctx.activeSetup == AppContext::SetupMode::Main) {
         auto *s = static_cast<SetupScreen *>(ctx.setupWidget.get());
-        if (!s->wasCancelled())
-          ctx.appCfg = s->getConfig();
-      } else {
-        if (static_cast<DXClusterSetup *>(ctx.setupWidget.get())->isSaved())
-          ctx.appCfg = static_cast<DXClusterSetup *>(ctx.setupWidget.get())
-                           ->updateConfig(ctx.appCfg);
+        if (!s->wasCancelled()) {
+          // Merge: getConfig() starts from the current config and only
+          // overwrites the fields SetupScreen manages, so all other fields
+          // (asteroid prefs, live spots, alarms, etc.) survive untouched.
+          ctx.appCfg = s->getConfig(ctx.appCfg);
+          SoundManager::getInstance().setMuted(ctx.appCfg.audioMuted);
+          SoundManager::getInstance().setVolume(ctx.appCfg.audioVolume);
+
+          // Sync watchlist store from updated config
+          auto oldW = ctx.watchlistStore->getAll();
+          for (const auto &c : oldW)
+            ctx.watchlistStore->remove(c);
+          for (const auto &c : ctx.appCfg.watchlist)
+            ctx.watchlistStore->add(c);
+        }
       }
       ctx.cfgMgr.save(ctx.appCfg);
+      if (ctx.dashboard && ctx.dashboard->spotProvider)
+        ctx.dashboard->spotProvider->updateConfig(ctx.appCfg);
       ctx.setupWidget.reset();
       ctx.setupFontMgr.reset();
+      ctx.setupCatalog.reset();
       ctx.activeSetup = AppContext::SetupMode::None;
       // Update state
       ctx.state->deCallsign = ctx.appCfg.callsign;
       ctx.state->deGrid = ctx.appCfg.grid;
       ctx.state->deLocation = {ctx.appCfg.lat, ctx.appCfg.lon};
+      if (ctx.dashboard && ctx.dashboard->satMgr)
+        ctx.dashboard->satMgr->setObserver(ctx.appCfg.lat, ctx.appCfg.lon);
+
+      // Re-apply theme, font, rotations and layout immediately
+      if (ctx.dashboard) {
+        // Re-apply custom font if configured
+        if (!ctx.appCfg.fontPath.empty()) {
+          if (!ctx.dashboard->fontMgr.loadFromFile(ctx.appCfg.fontPath,
+                                                   DEFAULT_FONT_SIZE))
+            ctx.dashboard->fontMgr.loadFromMemory(assets_font_ttf,
+                                                  assets_font_ttf_len,
+                                                  DEFAULT_FONT_SIZE);
+        } else {
+          ctx.dashboard->fontMgr.loadFromMemory(assets_font_ttf,
+                                                assets_font_ttf_len,
+                                                DEFAULT_FONT_SIZE);
+        }
+        ctx.dashboard->fontCatalog.recalculate(LOGICAL_WIDTH, LOGICAL_HEIGHT);
+
+        // Propagate theme, metric, and font changes to all dashboard widgets
+        for (auto *w : ctx.dashboard->widgets) {
+          if (w) {
+            w->setTheme(ctx.appCfg.theme);
+            w->setMetric(ctx.appCfg.useMetric);
+            w->onFontChanged();
+          }
+        }
+        // Re-apply rotation interval and widget lists to top-bar panes (0-3).
+        // applySidePanelMode handles panes 4-5; panes 0-3 must be updated here
+        // so that changes to rotationIntervalS take effect without restart.
+        auto &panes = ctx.dashboard->panes;
+        const auto &cfg = ctx.appCfg;
+        if (panes.size() >= 4) {
+          panes[0]->setRotation(cfg.pane1Rotation, cfg.rotationIntervalS, cfg.syncRotation);
+          panes[1]->setRotation(cfg.pane2Rotation, cfg.rotationIntervalS, cfg.syncRotation);
+          panes[2]->setRotation(cfg.pane3Rotation, cfg.rotationIntervalS, cfg.syncRotation);
+          panes[3]->setRotation(cfg.pane4Rotation, cfg.rotationIntervalS, cfg.syncRotation);
+        }
+        ctx.dashboard->applySidePanelMode(ctx.appCfg.pane5Rotation.empty()
+                                              ? "de_info"
+                                              : ctx.appCfg.pane5Rotation[0],
+                                          ctx);
+      }
     }
 
   } else {
     // Dashboard
     if (!ctx.dashboard) {
+      // Ensure the background loadCache() thread has finished before providers
+      // start calling fetchAsync() — otherwise cache entries are not yet in the
+      // memory map and every provider falls through to a live network fetch.
+      // SDL init typically consumes more time than loadCache() needs, so this
+      // returns immediately in the common case.
+#ifndef __EMSCRIPTEN__
+      ctx.netManager->waitForCacheLoad();
+#endif
       ctx.dashboard = std::make_unique<DashboardContext>(ctx);
+#ifndef __EMSCRIPTEN__
+      // Apply custom font if configured (embedded font used by default)
+      if (!ctx.appCfg.fontPath.empty()) {
+        if (!ctx.dashboard->fontMgr.loadFromFile(ctx.appCfg.fontPath,
+                                                 DEFAULT_FONT_SIZE))
+          ctx.dashboard->fontMgr.loadFromMemory(assets_font_ttf,
+                                                assets_font_ttf_len,
+                                                DEFAULT_FONT_SIZE);
+        ctx.dashboard->fontCatalog.recalculate(LOGICAL_WIDTH, LOGICAL_HEIGHT);
+        for (auto *w : ctx.dashboard->widgets) {
+          if (w)
+            w->onFontChanged();
+        }
+      }
+      if (ctx.webServer) {
+        ctx.webServer->setSatelliteManager(ctx.dashboard->satMgr.get());
+        ctx.webServer->setRotatorService(ctx.dashboard->rotatorService.get());
+        ctx.webServer->setPanes(&ctx.dashboard->panes);
+        ctx.webServer->setTimePanel(ctx.dashboard->timePanel.get());
+        ctx.webServer->setRssBanner(ctx.dashboard->rssBanner.get());
+        ctx.webServer->setPaneExpandControl(&ctx.paneExpandCmd);
+        ctx.webServer->setWeatherStore(ctx.deWeatherStore);
+        ctx.webServer->setBMEProvider(ctx.bmeProvider.get());
+        ctx.webServer->setBrightnessManager(ctx.brightnessMgr);
+        ctx.webServer->setStopwatch(static_cast<StopwatchPanel *>(
+            ctx.dashboard->widgetFactory_("stopwatch")));
+        ctx.webServer->setCalendarStore(ctx.calendarStore);
+      }
+      if (!ctx.startupAnnounceDone) {
+        ctx.startupAnnounceDone = true;
+        SoundManager::getInstance().speak("HamClock system online");
+      }
+#endif
     }
+
+    // Hold locationMutex for the entire update+render window so the WebServer
+    // thread cannot tear location/fps string fields mid-frame.  The lock is
+    // released at the end of this else-block (or at any early return) via RAII.
+    // Typical hold time: ~1–20 ms per tick; WebServer gets the lock in the
+    // SDL_Delay gap between ticks.
+    std::lock_guard<std::mutex> locLk(ctx.state->locationMutex);
 
     // Apply any config changes injected by the WebServer API (RPi/framebuffer
     // remote-control scenario).  The WebServer thread writes to ctx.appCfg
@@ -1768,27 +1053,138 @@ void main_tick() {
       ctx.state->deGrid = ctx.appCfg.grid;
       ctx.state->deLocation = {ctx.appCfg.lat, ctx.appCfg.lon};
       ctx.netManager->setCorsProxyUrl(ctx.appCfg.corsProxyUrl);
-      // Re-apply theme/metric to all live widgets without rebuilding dashboard
-      if (ctx.dashboard) {
-        for (auto const &[type, widget] : ctx.dashboard->widgetPool)
-          if (widget) {
-            widget->setTheme(ctx.appCfg.theme);
-            widget->setMetric(ctx.appCfg.useMetric);
-          }
-        ctx.dashboard->timePanel->setTheme(ctx.appCfg.theme);
-        ctx.dashboard->timePanel->setMetric(ctx.appCfg.useMetric);
-        ctx.dashboard->mapArea->setTheme(ctx.appCfg.theme);
-        ctx.dashboard->mapArea->setMetric(ctx.appCfg.useMetric);
-        ctx.dashboard->localPanel->setTheme(ctx.appCfg.theme);
-        ctx.dashboard->localPanel->setMetric(ctx.appCfg.useMetric);
-        ctx.dashboard->widgetSelector->setTheme(ctx.appCfg.theme);
+      ctx.netManager->setHubConfig(ctx.appCfg.hubMode, ctx.appCfg.hubIp,
+                                   ctx.appCfg.hubPort);
+      ctx.displayPower->setMethodByName(ctx.appCfg.displayPowerMethod);
+      SoundManager::getInstance().setMuted(ctx.appCfg.audioMuted);
+
+      // Reload WatchlistStore from the updated config
+      ctx.watchlistStore->clear();
+      for (const auto &call : ctx.appCfg.watchlist) {
+        ctx.watchlistStore->add(call);
       }
+
       LOG_I("Main", "Config reloaded from remote API: callsign={}",
             ctx.appCfg.callsign);
+
+      // Rebuild dashboard to refresh all widgets with new config (host, port,
+      // overlays, theme, metric, etc.)
+      if (ctx.dashboard) {
+        // Null out WebServer's dashboard-owned raw pointers before teardown to
+        // prevent heap-use-after-free: WebServer threads can be mid-handler
+        // reading panes_/timePanel_/etc. while the main thread destroys them.
+#ifndef __EMSCRIPTEN__
+        if (ctx.webServer) {
+          ctx.webServer->setPanes(nullptr);
+          ctx.webServer->setTimePanel(nullptr);
+          ctx.webServer->setRssBanner(nullptr);
+          ctx.webServer->setSatelliteManager(nullptr);
+          ctx.webServer->setRotatorService(nullptr);
+          ctx.webServer->setStopwatch(nullptr);
+          ctx.webServer->setADIFProvider(nullptr);
+        }
+#endif
+        ctx.dashboard.reset();
+        LOG_I("Main", "Dashboard rebuild triggered by remote config reload");
+        return; // Exit tick early; dashboard will be re-created on next frame
+      }
     }
 
+    // Surgical map updates (no full reset)
+    if (ctx.mapUpdateRequested.exchange(false, std::memory_order_acq_rel)) {
+      if (ctx.dashboard && ctx.dashboard->mapArea) {
+        // MapWidget detects config changes in its own update() call, 
+        // we just need to ensure we don't trigger a full reload.
+        LOG_I("Main", "Lightweight map update triggered");
+      }
+    }
+
+    // Process rotation control commands from REST API (WebServer thread).
+    int rcmd = ctx.rotationCmd.exchange(0, std::memory_order_acq_rel);
+    if (rcmd != 0 && ctx.dashboard) {
+      int rpane = ctx.rotationCmdPane.load(std::memory_order_relaxed);
+      int rwidget = ctx.rotationCmdWidget.load(std::memory_order_relaxed);
+      auto applyPane = [&](PaneContainer &p) {
+        if (rcmd == 1)
+          p.setPaused(true);
+        else if (rcmd == 2)
+          p.setPaused(false);
+        else if (rcmd == 3)
+          p.forceAdvance();
+        else if (rcmd == 4 && rwidget >= 0)
+        { auto all = WidgetRegistry::instance().getAll(true); if (rwidget < (int)all.size()) p.jumpToType(all[rwidget]->typeId); }
+      };
+      if (rpane >= 0 && rpane < (int)ctx.dashboard->panes.size()) {
+        applyPane(*ctx.dashboard->panes[rpane]);
+      } else {
+        for (auto &p : ctx.dashboard->panes)
+          applyPane(*p);
+      }
+    }
+
+    // Process pane expand/collapse commands from REST API.
+    int ecmd = ctx.paneExpandCmd.exchange(-1, std::memory_order_acq_rel);
+    if (ecmd >= 0 && ctx.dashboard)
+      ctx.dashboard->expandPane(ecmd, ctx);
+    else if (ecmd == -2 && ctx.dashboard)
+      ctx.dashboard->restorePane(ctx);
+
+    // Process set_pane commands queued from the REST API network thread.
+    // These must run here (main/render thread) because setRotation() calls
+    // onResize() which may call SDL_DestroyTexture (e.g. DXClusterPanel).
+    // Drain the entire queue each frame — rapid-fire API calls (e.g. resetting
+    // all 6 panes at once) must all land, not collapse to the last one.
+#ifndef __EMSCRIPTEN__
+    if (ctx.webServer && ctx.dashboard) {
+      auto cmds = ctx.webServer->drainPendingPaneSets();
+      const int intS  = ctx.appCfg.rotationIntervalS;
+      const bool sync = ctx.appCfg.syncRotation;
+      for (const auto &psc : cmds) {
+        if (psc.pane < 0 || psc.pane >= (int)ctx.dashboard->panes.size())
+          continue;
+        auto &p = ctx.dashboard->panes[psc.pane];
+        if (psc.action == 1) {
+          p->forceAdvance();
+        } else if (psc.action == 2 && !psc.widget.empty()) {
+          auto rot = p->getRotation();
+          if (std::find(rot.begin(), rot.end(), psc.widget) == rot.end()) {
+            rot.push_back(psc.widget);
+            p->setRotation(rot, intS, sync);
+          }
+        } else if (psc.action == 3 && !psc.widget.empty()) {
+          auto rot = p->getRotation();
+          rot.erase(std::remove(rot.begin(), rot.end(), psc.widget), rot.end());
+          if (!rot.empty())
+            p->setRotation(rot, intS, sync);
+        } else if (psc.action == 4 && !psc.widget.empty()) {
+          p->setRotation({psc.widget}, intS, sync);
+        }
+      }
+    }
+#endif // __EMSCRIPTEN__
+
+    // Always call update() — this processes SDL events and keeps interaction
+    // responsive. Only render() is throttled.
     ctx.dashboard->update(ctx);
+
+#ifndef __EMSCRIPTEN__
+    // Render at 2fps at idle; boost to 20fps for 2s after any mouse/touch input.
+    static Uint32 s_lastRenderMs = 0;
+    static constexpr Uint32 kIdleIntervalMs = 500;  // 2fps
+    static constexpr Uint32 kActiveIntervalMs = 50; // 20fps during interaction
+    static constexpr Uint32 kMouseWindowMs = 2000;  // stay fast 2s after input
+    const Uint32 renderNow = SDL_GetTicks();
+    const bool mouseActive =
+        (renderNow - ctx.dashboard->lastMouseMotionMs < kMouseWindowMs);
+    const Uint32 renderInterval =
+        mouseActive ? kActiveIntervalMs : kIdleIntervalMs;
+    if (renderNow - s_lastRenderMs >= renderInterval) {
+      s_lastRenderMs = renderNow;
+      ctx.dashboard->render(ctx);
+    }
+#else
     ctx.dashboard->render(ctx);
+#endif
 
     if (!ctx.appRunning) {
 #ifdef __EMSCRIPTEN__

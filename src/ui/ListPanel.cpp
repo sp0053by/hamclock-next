@@ -33,43 +33,32 @@ void ListPanel::render(SDL_Renderer *renderer) {
 
   ThemeColors themes = getThemeColors(theme_);
 
-  // Background
-  SDL_SetRenderDrawBlendMode(
-      renderer, (theme_ == "glass") ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
-  SDL_SetRenderDrawColor(renderer, themes.bg.r, themes.bg.g, themes.bg.b,
-                         themes.bg.a);
-  SDL_Rect bg = {x_, y_, width_, height_};
-  SDL_RenderFillRect(renderer, &bg);
+  renderChrome(renderer);
 
-  // Draw pane border
-  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g,
-                         themes.border.b, themes.border.a);
-  SDL_Rect rect = {x_, y_, width_, height_}; // Renamed from 'rect' to 'bg' for
-                                             // fill, keeping 'rect' for border
-  SDL_RenderDrawRect(renderer, &rect);
-
-  int pad = std::max(2, static_cast<int>(width_ * 0.03f));
   bool titleFontChanged = (titleFontSize_ != lastTitleFontSize_);
   bool rowFontChanged = (rowFontSize_ != lastRowFontSize_);
 
-  // Title (centered, cyan)
+  // Title (standardized position and style)
   if (titleFontChanged || !titleTex_) {
     if (titleTex_) {
       MemoryMonitor::getInstance().destroyTexture(titleTex_);
     }
     SDL_Color cyan = themes.accent;
-    titleTex_ = fontMgr_.renderText(renderer, title_, cyan, titleFontSize_,
-                                    &titleW_, &titleH_);
-    lastTitleFontSize_ = titleFontSize_;
+    titleTex_ = fontMgr_.catalog()->renderText(
+        renderer, title_, cyan, FontStyle::MicroBold, &titleW_, &titleH_);
+    lastTitleFontSize_ = fontMgr_.catalog()->ptSize(FontStyle::MicroBold);
   }
 
-  int curY = y_ + pad;
   if (titleTex_) {
-    int tx = x_ + (width_ - titleW_) / 2;
-    SDL_Rect dst = {tx, curY, titleW_, titleH_};
+    SDL_Rect dst = {x_ + 10, y_ + 5, titleW_, titleH_};
     SDL_RenderCopy(renderer, titleTex_, nullptr, &dst);
-    curY += titleH_ + pad;
+    // Dynamic height if the title is larger than default 20px
+    titleAreaH_ = std::max(20, titleH_ + 10); 
   }
+
+  // Start rows below title area
+  contentY_ = y_ + titleAreaH_;
+  int curY = contentY_;
 
   // Rebuild row cache on font change or row count change
   if (rowCache_.size() != rows_.size() || rowFontChanged) {
@@ -87,10 +76,10 @@ void ListPanel::render(SDL_Renderer *renderer) {
   if (rows_.empty())
     return;
 
-  // Divide remaining space evenly among rows
-  int remaining = (y_ + height_) - curY;
-  int rowH =
-      std::max(rowFontSize_ + 4, remaining / static_cast<int>(rows_.size()));
+  // Divide remaining space evenly among rows (accounting for any footer/legend)
+  int remaining = (y_ + height_ - footerH_) - curY;
+  rowH_ = std::max(rowFontSize_ + 4, remaining / static_cast<int>(rows_.size()));
+  int rowH = rowH_;
 
   SDL_Color rowColor = themes.text;
   for (size_t i = 0; i < rows_.size(); ++i) {
@@ -109,34 +98,43 @@ void ListPanel::render(SDL_Renderer *renderer) {
     RenderUtils::drawRect(renderer, x_ + 1, rowY, width_ - 2, rowH,
                           stripeColor);
 
-    // Render row text (cached). Subclasses can override row color via getRowColor.
+    // Render row text (via overridable method)
     SDL_Color thisRowColor = getRowColor(static_cast<int>(i), rowColor);
-    auto &rc = rowCache_[i];
-    bool colorChanged = (rc.color.r != thisRowColor.r ||
-                         rc.color.g != thisRowColor.g ||
-                         rc.color.b != thisRowColor.b);
-    if (rows_[i] != rc.text || colorChanged) {
-      if (rc.tex) {
-        MemoryMonitor::getInstance().destroyTexture(rc.tex);
-        rc.tex = nullptr;
-      }
-      rc.tex = fontMgr_.renderText(renderer, rows_[i], thisRowColor,
-                                   rowFontSize_, &rc.w, &rc.h);
-      rc.text = rows_[i];
-      rc.color = thisRowColor;
-    }
+    renderRowText(renderer, static_cast<int>(i), x_ + 1, rowY, width_ - 2, rowH,
+                  thisRowColor);
+  }
+}
+
+void ListPanel::renderRowText(SDL_Renderer *renderer, int index, int rx, int ry,
+                              int rw, int rh, SDL_Color color) {
+  int pad = std::max(2, static_cast<int>(width_ * 0.03f));
+  auto &rc = rowCache_[index];
+  bool colorChanged =
+      (rc.color.r != color.r || rc.color.g != color.g || rc.color.b != color.b);
+
+  if (rows_[index] != rc.text || colorChanged) {
     if (rc.tex) {
-      int ty = rowY + (rowH - rc.h) / 2;
-      SDL_Rect dst = {x_ + pad, ty, rc.w, rc.h};
-      SDL_RenderCopy(renderer, rc.tex, nullptr, &dst);
+      MemoryMonitor::getInstance().destroyTexture(rc.tex);
+      rc.tex = nullptr;
     }
+    rc.tex = fontMgr_.renderText(renderer, rows_[index], color, rowFontSize_,
+                                 &rc.w, &rc.h);
+    rc.text = rows_[index];
+    rc.color = color;
+  }
+
+  if (rc.tex) {
+    int tx = rx + pad;
+    int ty = ry + (rh - rc.h) / 2;
+    SDL_Rect dst = {tx, ty, rc.w, rc.h};
+    SDL_RenderCopy(renderer, rc.tex, nullptr, &dst);
   }
 }
 
 void ListPanel::onResize(int x, int y, int w, int h) {
   Widget::onResize(x, y, w, h);
   auto *cat = fontMgr_.catalog();
-  titleFontSize_ = cat->ptSize(FontStyle::Fast);
+  titleFontSize_ = cat->ptSize(FontStyle::MicroBold);
   rowFontSize_ = cat->ptSize(FontStyle::Fast);
   destroyCache();
 }

@@ -1,10 +1,13 @@
 #include "SatelliteManager.h"
 #include "../services/RotatorService.h"
 #include "Logger.h"
+#include "Constants.h"
+#include "StringUtils.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <fstream>
 #include <sstream>
 
 // Trim whitespace from both ends of a string.
@@ -18,7 +21,21 @@ static std::string trim(const std::string &s) {
 
 SatelliteManager::SatelliteManager(NetworkManager &net) : net_(net) {}
 
+SatelliteManager::~SatelliteManager() {
+  if (rotator_) {
+    rotator_->stopAutoTrack();
+  }
+}
+
+void SatelliteManager::setRotatorService(RotatorService *rotator) {
+  if (rotator_ && !rotator) {
+    rotator_->stopAutoTrack();
+  }
+  rotator_ = rotator;
+}
+
 void SatelliteManager::fetch(bool force) {
+  lastFetchMs_ = SDL_GetTicks();
   // Skip if data is fresh (< 24 hours) unless forced
   if (!force && dataValid_) {
     auto elapsed = std::chrono::steady_clock::now() - lastFetch_;
@@ -26,18 +43,34 @@ void SatelliteManager::fetch(bool force) {
       return;
   }
 
+  loadLocalTLEs();
+
   LOG_I("SatelliteManager", "Fetching TLE data from celestrak...");
 
   net_.fetchAsync(
       TLE_URL,
-      [this](std::string response) {
+      [](std::string response) {
         if (response.empty()) {
           LOG_E("SatelliteManager", "Fetch failed (empty response)");
           return;
         }
-        parse(response);
+        SDL_Event ev;
+        SDL_zero(ev);
+        ev.type = HamClock::AE_BASE_EVENT + HamClock::AE_SATELLITE_DATA_READY;
+        ev.user.data1 = new std::string(std::move(response));
+        SDL_PushEvent(&ev);
       },
       86400); // 24 hour cache age
+
+  // Also fetch custom SCCs
+  const auto &cfg = ConfigManager::instance().getConfig();
+  for (int scc : cfg.customSatelliteSCCs) {
+    fetchSCC(scc);
+  }
+}
+
+void SatelliteManager::onDataReady(const std::string &raw) {
+  parse(raw);
 }
 
 void SatelliteManager::update() {
@@ -51,8 +84,8 @@ void SatelliteManager::trackSatellite(const std::string &satName) {
 
   if (rotator_) {
     if (satName.empty()) {
+      rotator_->stopAutoTrack(); // null RotatorService::currentSat_ before destroying Satellite
       currentSat_.reset();
-      rotator_->stopAutoTrack();
     } else {
       // Find the TLE for this satellite
       auto it = std::find_if(
@@ -71,8 +104,8 @@ void SatelliteManager::trackSatellite(const std::string &satName) {
         rotator_->autoTrack(currentSat_.get());
       } else {
         LOG_W("SatManager", "Cannot track '{}': TLE not found", satName);
+        rotator_->stopAutoTrack(); // null RotatorService::currentSat_ before destroying Satellite
         currentSat_.reset();
-        rotator_->stopAutoTrack();
       }
     }
   }
@@ -122,7 +155,7 @@ void SatelliteManager::parse(const std::string &raw) {
 
     // Extract NORAD ID from line 1 (columns 3-7)
     if (l1.size() >= 7) {
-      tle.noradId = std::atoi(l1.substr(2, 5).c_str());
+      tle.noradId = StringUtils::safe_stoi(l1.substr(2, 5));
     }
 
     result.push_back(std::move(tle));
@@ -153,6 +186,7 @@ void SatelliteManager::parse(const std::string &raw) {
         });
 
     if (it != satellites_.end()) {
+      rotator_->stopAutoTrack(); // null before destroying old Satellite
       currentSat_ = std::make_unique<Satellite>(*it);
       currentSat_->setObserver(obsLat_, obsLon_);
       rotator_->autoTrack(currentSat_.get()); // Update TLE
@@ -162,7 +196,9 @@ void SatelliteManager::parse(const std::string &raw) {
 
 std::vector<SatelliteTLE> SatelliteManager::getSatellites() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return satellites_;
+  std::vector<SatelliteTLE> all = satellites_;
+  all.insert(all.end(), customSatellites_.begin(), customSatellites_.end());
+  return all;
 }
 
 bool SatelliteManager::hasData() const {
@@ -170,16 +206,21 @@ bool SatelliteManager::hasData() const {
   return dataValid_;
 }
 
-const SatelliteTLE *SatelliteManager::findByNoradId(int noradId) const {
+std::optional<SatelliteTLE>
+SatelliteManager::findByNoradId(int noradId) const {
   std::lock_guard<std::mutex> lock(mutex_);
   for (const auto &sat : satellites_) {
     if (sat.noradId == noradId)
-      return &sat;
+      return sat;
   }
-  return nullptr;
+  for (const auto &sat : customSatellites_) {
+    if (sat.noradId == noradId)
+      return sat;
+  }
+  return std::nullopt;
 }
 
-const SatelliteTLE *
+std::optional<SatelliteTLE>
 SatelliteManager::findByName(const std::string &search) const {
   std::lock_guard<std::mutex> lock(mutex_);
 
@@ -195,7 +236,156 @@ SatelliteManager::findByName(const std::string &search) const {
     std::transform(sat.name.begin(), sat.name.end(), satLower.begin(),
                    [](unsigned char c) { return std::tolower(c); });
     if (satLower.find(lower) != std::string::npos)
-      return &sat;
+      return sat;
   }
-  return nullptr;
+  for (const auto &sat : customSatellites_) {
+    std::string satLower;
+    satLower.resize(sat.name.size());
+    std::transform(sat.name.begin(), sat.name.end(), satLower.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    if (satLower.find(lower) != std::string::npos)
+      return sat;
+  }
+  return std::nullopt;
+}
+
+void SatelliteManager::addCustomSCC(int noradId) {
+  auto &cfg = ConfigManager::instance().getConfig();
+  if (std::find(cfg.customSatelliteSCCs.begin(), cfg.customSatelliteSCCs.end(),
+                noradId) == cfg.customSatelliteSCCs.end()) {
+    cfg.customSatelliteSCCs.push_back(noradId);
+    ConfigManager::instance().save(cfg);
+    fetchSCC(noradId);
+  }
+}
+
+void SatelliteManager::removeCustomSCC(int noradId) {
+  auto &cfg = ConfigManager::instance().getConfig();
+  auto it = std::find(cfg.customSatelliteSCCs.begin(),
+                      cfg.customSatelliteSCCs.end(), noradId);
+  if (it != cfg.customSatelliteSCCs.end()) {
+    cfg.customSatelliteSCCs.erase(it);
+    ConfigManager::instance().save(cfg);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    customSatellites_.erase(std::remove_if(customSatellites_.begin(),
+                                           customSatellites_.end(),
+                                           [noradId](const SatelliteTLE &s) {
+                                             return s.noradId == noradId;
+                                           }),
+                            customSatellites_.end());
+  }
+}
+
+void SatelliteManager::addCustomTLE(const SatelliteTLE &tle) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  // Remove if exists
+  customSatellites_.erase(
+      std::remove_if(customSatellites_.begin(), customSatellites_.end(),
+                     [&](const SatelliteTLE &s) { return s.name == tle.name; }),
+      customSatellites_.end());
+
+  customSatellites_.push_back(tle);
+  saveLocalTLEs();
+}
+
+void SatelliteManager::removeCustomTLE(const std::string &satName) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  customSatellites_.erase(
+      std::remove_if(customSatellites_.begin(), customSatellites_.end(),
+                     [&](const SatelliteTLE &s) { return s.name == satName; }),
+      customSatellites_.end());
+  saveLocalTLEs();
+}
+
+void SatelliteManager::fetchSCC(int noradId) {
+  std::string url = SCC_URL_TEMPLATE;
+  size_t pos = url.find("{}");
+  if (pos != std::string::npos) {
+    url.replace(pos, 2, std::to_string(noradId));
+  }
+
+  net_.fetchAsync(
+      url,
+      [noradId](std::string response) {
+        if (response.empty()) {
+          LOG_W("SatelliteManager", "Fetch failed for SCC {}", noradId);
+          return;
+        }
+
+        SDL_Event ev;
+        SDL_zero(ev);
+        ev.type = HamClock::AE_BASE_EVENT + HamClock::AE_SATELLITE_DATA_READY;
+        ev.user.data1 = new std::string(std::move(response));
+        SDL_PushEvent(&ev);
+      },
+      86400);
+}
+
+void SatelliteManager::loadLocalTLEs() {
+  auto path = getLocalTLEPath();
+  if (!std::filesystem::exists(path))
+    return;
+
+  std::ifstream ifs(path);
+  if (!ifs)
+    return;
+
+  std::string content((std::istreambuf_iterator<char>(ifs)),
+                      (std::istreambuf_iterator<char>()));
+
+  std::istringstream stream(content);
+  std::vector<SatelliteTLE> loaded;
+  std::string n, l1, l2;
+  while (std::getline(stream, n) && std::getline(stream, l1) &&
+         std::getline(stream, l2)) {
+    SatelliteTLE tle;
+    tle.name = trim(n);
+    tle.line1 = trim(l1);
+    tle.line2 = trim(l2);
+    if (tle.line1.size() >= 7) {
+      tle.noradId = StringUtils::safe_stoi(tle.line1.substr(2, 5));
+    }
+    loaded.push_back(tle);
+  }
+
+  std::lock_guard<std::mutex> lock(mutex_);
+  // Merge with existing custom satellites (which might contain SCCs)
+  // Local TLEs are identified as not being in cfg.customSatelliteSCCs
+  const auto &cfg = ConfigManager::instance().getConfig();
+
+  // Clear non-SCC custom satellites
+  customSatellites_.erase(
+      std::remove_if(customSatellites_.begin(), customSatellites_.end(),
+                     [&](const SatelliteTLE &s) {
+                       return std::find(cfg.customSatelliteSCCs.begin(),
+                                        cfg.customSatelliteSCCs.end(),
+                                        s.noradId) ==
+                              cfg.customSatelliteSCCs.end();
+                     }),
+      customSatellites_.end());
+
+  for (const auto &tle : loaded) {
+    customSatellites_.push_back(tle);
+  }
+}
+
+void SatelliteManager::saveLocalTLEs() {
+  const auto &cfg = ConfigManager::instance().getConfig();
+  std::ofstream ofs(getLocalTLEPath());
+  if (!ofs)
+    return;
+
+  // Only save satellites that AREN'T from SCC fetch (those are in config.json)
+  for (const auto &tle : customSatellites_) {
+    if (std::find(cfg.customSatelliteSCCs.begin(),
+                  cfg.customSatelliteSCCs.end(),
+                  tle.noradId) == cfg.customSatelliteSCCs.end()) {
+      ofs << tle.name << "\n" << tle.line1 << "\n" << tle.line2 << "\n";
+    }
+  }
+}
+
+std::filesystem::path SatelliteManager::getLocalTLEPath() const {
+  return ConfigManager::instance().configDir() / "user_sats.tle";
 }

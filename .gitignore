@@ -1,5 +1,10 @@
 # Build artifacts
 build*/
+*.pdf
+
+# Android signing key — never commit; store as a GitHub repo secret for CI/CD.
+# Generated locally on first run of scripts/build-android-docker.sh.
+packaging/android-release.keystore
 *.db
 *.log
 .cache/
@@ -28,8 +33,27 @@ working_docs/
 hamclock-original
 open-hamclock-backend
 .claude
+.agent
 AI_RULES.md
 CLAUDE.md
+GEMINI.md
 
 # Docker
 docker-build/
+
+# Claude Code sandbox
+.bash_profile
+.bashrc
+.gitconfig
+.gitmodules
+.idea
+.profile
+.ripgreprc
+.vscode
+.zprofile
+.zshrc
+HEAD
+config
+hooks
+objects
+refs

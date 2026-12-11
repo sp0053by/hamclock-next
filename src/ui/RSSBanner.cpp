@@ -47,20 +47,7 @@ void RSSBanner::render(SDL_Renderer *renderer) {
   if (currentLines_.empty())
     return;
 
-  ThemeColors themes = getThemeColors(theme_);
-
-  // Background
-  SDL_SetRenderDrawBlendMode(
-      renderer, (theme_ == "glass") ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
-  SDL_SetRenderDrawColor(renderer, themes.bg.r, themes.bg.g, themes.bg.b,
-                         themes.bg.a);
-  SDL_Rect rect = {x_, y_, width_, height_};
-  SDL_RenderFillRect(renderer, &rect);
-
-  // Draw pane border
-  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g,
-                         themes.border.b, themes.border.a);
-  SDL_RenderDrawRect(renderer, &rect);
+  renderChrome(renderer);
 
   // Clip to banner bounds
   SDL_Rect clipRect = {x_, y_, width_, height_};
@@ -122,7 +109,7 @@ void RSSBanner::rebuildTextures(SDL_Renderer *renderer) {
   // Estimate maximum safe character length
   int maxChars = (kMaxTextureWidth - 100) / kMaxCharWidth; // Leave margin
 
-  if (fullText.size() > maxChars) {
+  if (fullText.size() > static_cast<size_t>(maxChars)) {
     fullText = fullText.substr(0, maxChars - 3) + "...";
   }
 
@@ -160,10 +147,10 @@ void RSSBanner::rebuildTextures(SDL_Renderer *renderer) {
 
     // Truncate individual lines if still too long
     int perLineMaxChars = maxChars / 2;
-    if (l1.size() > perLineMaxChars) {
+    if (l1.size() > static_cast<size_t>(perLineMaxChars)) {
       l1 = l1.substr(0, perLineMaxChars - 3) + "...";
     }
-    if (l2.size() > perLineMaxChars) {
+    if (l2.size() > static_cast<size_t>(perLineMaxChars)) {
       l2 = l2.substr(0, perLineMaxChars - 3) + "...";
     }
 

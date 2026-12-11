@@ -1,5 +1,6 @@
 #include "AuroraPanel.h"
 #include "../core/Theme.h"
+#include "FontCatalog.h"
 #include <SDL.h>
 #include <mutex>
 
@@ -36,33 +37,36 @@ void AuroraPanel::render(SDL_Renderer *renderer) {
   }
 
   ThemeColors themes = getThemeColors(theme_);
+  auto *cat = fontMgr_.catalog();
 
-  // Background
-  SDL_SetRenderDrawBlendMode(
-      renderer, (theme_ == "glass") ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
-  SDL_SetRenderDrawColor(renderer, themes.bg.r, themes.bg.g, themes.bg.b,
-                         themes.bg.a);
-  SDL_Rect rect = {x_, y_, width_, height_};
-  SDL_RenderFillRect(renderer, &rect);
-
-  // Draw pane border
-  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g,
-                         themes.border.b, themes.border.a);
-  SDL_RenderDrawRect(renderer, &rect);
+  renderChrome(renderer);
 
   SDL_Texture *tex = texMgr_.get("aurora_latest");
+  int titleH = 20;
   if (tex && imageReady_) {
-    // Aurora images are typically square or circular
-    int drawSz = std::min(width_, height_) - 10;
-    SDL_Rect dst = {x_ + (width_ - drawSz) / 2, y_ + (height_ - drawSz) / 2 + 5,
-                    drawSz, drawSz};
+    // Shrink slightly to clear title area
+    int drawSz = std::min(width_ - 10, height_ - titleH - 10);
+    SDL_Rect dst = {x_ + (width_ - drawSz) / 2,
+                    y_ + titleH + (height_ - titleH - drawSz) / 2, drawSz,
+                    drawSz};
     SDL_RenderCopy(renderer, tex, nullptr, &dst);
   } else {
-    fontMgr_.drawText(renderer, "Loading Aurora...", x_ + width_ / 2,
-                      y_ + height_ / 2, {150, 150, 150, 255}, 12, false, true);
+    cat->drawText(renderer, "Loading Aurora...", x_ + width_ / 2,
+                  y_ + titleH + (height_ - titleH) / 2, themes.textDim,
+                  FontStyle::Fast, true);
   }
 
-  fontMgr_.drawText(renderer,
-                    north_ ? "Aurora Forecast (N)" : "Aurora Forecast (S)",
-                    x_ + 5, y_ + 5, themes.accent, 10);
+  cat->drawText(renderer,
+                north_ ? "Aurora Forecast (N)" : "Aurora Forecast (S)", x_ + 10,
+                y_ + 5, themes.accent, FontStyle::MicroBold);
 }
+
+void AuroraPanel::onResize(int x, int y, int w, int h) {
+  Widget::onResize(x, y, w, h);
+}
+
+#include "WidgetRegistry.h"
+REGISTER_WIDGET("aurora", "Aurora", false, false, {
+  return std::make_unique<AuroraPanel>(
+      0, 0, 0, 0, deps.fontMgr, deps.texMgr, *deps.auroraProvider);
+})

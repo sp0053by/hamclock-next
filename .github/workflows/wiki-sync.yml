@@ -1,0 +1,25 @@
+name: Wiki Sync
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'docs/wiki/**'
+
+jobs:
+  sync_wiki:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Sync to Wiki
+        uses: Andrew-Chen-Wang/github-wiki-action@v5
+        with:
+          strategy: clone
+          path: docs/wiki
+          commit-message: "Auto-sync wiki from docs/wiki [skip ci]"
+          token: ${{ secrets.GITHUB_TOKEN }}

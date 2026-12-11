@@ -138,24 +138,17 @@ void SatPanel::render(SDL_Renderer *renderer) {
 
   ThemeColors themes = getThemeColors(theme_);
 
-  // Background
-  SDL_SetRenderDrawBlendMode(
-      renderer, (theme_ == "glass") ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
-  SDL_SetRenderDrawColor(renderer, themes.bg.r, themes.bg.g, themes.bg.b,
-                         themes.bg.a);
-  SDL_RenderFillRect(renderer, &clip);
-
-  // Draw pane border
-  SDL_SetRenderDrawColor(renderer, themes.border.r, themes.border.g,
-                         themes.border.b, themes.border.a);
-  SDL_RenderDrawRect(renderer, &clip);
+  renderChrome(renderer);
 
   int pad = 2;
-  int curY = y_ + pad;
+  int titleH = 20;
+  renderTitle(renderer, fontMgr_, "Satellite");
+
+  int curY = y_ + titleH + pad;
 
   // Text colors
-  SDL_Color white = {255, 255, 255, 255};
-  SDL_Color gray = {180, 180, 180, 255};
+  SDL_Color white = themes.text;
+  SDL_Color gray = themes.textDim;
 
   // Render text lines (centered)
   for (int i = 0; i < kNumLines; ++i) {
@@ -166,7 +159,15 @@ void SatPanel::render(SDL_Renderer *renderer) {
                       (lineFontSize_[i] != lastLineFontSize_[i]);
     if (needRedraw) {
       MemoryMonitor::getInstance().destroyTexture(lineTex_[i]);
-      SDL_Color c = (i == 0) ? white : gray; // name white, rest gray
+      SDL_Color c = gray;
+      if (i == 0) {
+        c = white;
+      } else if (i == 4) {
+        // TLE Age: if > 14 days, show in danger color
+        if (predictor_ && predictor_->tleAgeDays() > MAX_TLE_AGE_DAYS) {
+          c = themes.danger;
+        }
+      }
       lineTex_[i] = fontMgr_.renderText(
           renderer, lineText_[i], c, lineFontSize_[i], &lineW_[i], &lineH_[i]);
       lastLineText_[i] = lineText_[i];
@@ -191,7 +192,7 @@ void SatPanel::render(SDL_Renderer *renderer) {
     float cy = plotTop + plotH / 2.0f;
     texMgr_.generateLineTexture(renderer, "line_aa");
     texMgr_.generateMarkerTextures(renderer);
-    renderPolarPlot(renderer, cx, cy, radius);
+    renderPolarPlot(renderer, cx, cy, radius, themes);
   }
 
   SDL_RenderSetClipRect(renderer, nullptr);
@@ -255,7 +256,7 @@ nlohmann::json SatPanel::getDebugData() const {
 }
 
 void SatPanel::renderPolarPlot(SDL_Renderer *renderer, float cx, float cy,
-                               int radius) {
+                               int radius, const ThemeColors& themes) {
   // --- Compass labels (outside the circle) ---
   if (compassFontSize_ != lastCompassFontSize_) {
     for (int i = 0; i < kNumCompass; ++i) {
@@ -264,7 +265,7 @@ void SatPanel::renderPolarPlot(SDL_Renderer *renderer, float cx, float cy,
     lastCompassFontSize_ = compassFontSize_;
   }
 
-  SDL_Color dimGray = {120, 120, 120, 255};
+  SDL_Color dimGray = themes.textDim;
   for (int i = 0; i < kNumCompass; ++i) {
     if (!compassTex_[i]) {
       compassTex_[i] =
@@ -298,7 +299,7 @@ void SatPanel::renderPolarPlot(SDL_Renderer *renderer, float cx, float cy,
     }
     RenderUtils::drawPolylineTextured(renderer, lineTex, segs.data(),
                                       static_cast<int>(segs.size()), 1.5f,
-                                      {60, 60, 60, 255});
+                                      themes.border);
   }
 
   // --- Radial lines (every 45 degrees) ---
@@ -308,7 +309,7 @@ void SatPanel::renderPolarPlot(SDL_Renderer *renderer, float cx, float cy,
     float ey = static_cast<float>(cy - radius * std::cos(angle));
     RenderUtils::drawThickLineTextured(
         renderer, lineTex, static_cast<float>(cx), static_cast<float>(cy), ex,
-        ey, 1.5f, {60, 60, 60, 255});
+        ey, 1.5f, themes.border);
   }
 
   // --- Pass trajectory arc (green) ---
@@ -322,7 +323,7 @@ void SatPanel::renderPolarPlot(SDL_Renderer *renderer, float cx, float cy,
     }
     RenderUtils::drawPolylineTextured(renderer, lineTex, poly.data(),
                                       static_cast<int>(poly.size()), 3.0f,
-                                      {0, 200, 0, 255});
+                                      themes.success);
   }
 
   // --- Current satellite position (if above horizon) ---
@@ -336,18 +337,17 @@ void SatPanel::renderPolarPlot(SDL_Renderer *renderer, float cx, float cy,
     SDL_Texture *mTex = texMgr_.get("marker_circle");
     if (mTex) {
       SDL_FRect mDst = {sx - markerR, sy - markerR, markerR * 2, markerR * 2};
-      SDL_SetTextureColorMod(mTex, 0, 255, 0);
+      SDL_SetTextureColorMod(mTex, themes.success.r, themes.success.g, themes.success.b);
       SDL_SetTextureAlphaMod(mTex, 255);
       SDL_RenderCopyF(renderer, mTex, nullptr, &mDst);
     }
 
     // Label: elevation angle
     char elBuf[16];
-    std::snprintf(elBuf, sizeof(elBuf), "%.0f%c", currentPos_.el, '\xB0');
-    SDL_Color green = {0, 255, 0, 255};
-    fontMgr_.drawText(renderer, elBuf, static_cast<int>(sx + markerR + 2),
-                      static_cast<int>(sy - compassFontSize_ / 2.0f), green,
-                      compassFontSize_);
+    std::snprintf(elBuf, sizeof(elBuf), "%.0f°", currentPos_.el);
+    fontMgr_.catalog()->drawText(
+        renderer, elBuf, static_cast<int>(sx + markerR + 2),
+        static_cast<int>(sy - compassFontSize_ / 2.0f), themes.success, FontStyle::Fast);
   }
 }
 

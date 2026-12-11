@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../core/ConfigManager.h"
 #include "FontManager.h"
 #include "Widget.h"
 
@@ -11,13 +12,18 @@ struct SDL_Texture;
 class CallsignClock : public Widget {
 public:
     CallsignClock(int x, int y, int w, int h,
-                  FontManager& fontMgr, const std::string& callsign)
+                  FontManager& fontMgr, const std::string& callsign,
+                  AppConfig& config)
         : Widget(x, y, w, h)
         , fontMgr_(fontMgr)
-        , callsign_(callsign) {}
+        , callsign_(callsign)
+        , config_(config) {}
 
     ~CallsignClock() override { destroyCache(); }
 
+    std::string getName() const override { return "CallsignClock"; }
+    const char *typeId() const override { return "callsign_clock"; }
+    std::string getDisplayName() const override { return "Callsign/Clock"; }
     void update() override;
     void render(SDL_Renderer* renderer) override;
     void onResize(int x, int y, int w, int h) override;
@@ -27,6 +33,7 @@ private:
 
     FontManager& fontMgr_;
     std::string callsign_;
+    AppConfig& config_;
 
     // Cached textures: callsign (static), time (changes per second), date (changes per day)
     SDL_Texture* callTex_ = nullptr;
@@ -42,11 +49,4 @@ private:
 
     std::string currentTime_;
     std::string currentDate_;
-
-    int callFontSize_ = 24;
-    int timeFontSize_ = 16;
-    int dateFontSize_ = 12;
-    int lastCallFontSize_ = 0;
-    int lastTimeFontSize_ = 0;
-    int lastDateFontSize_ = 0;
 };

@@ -4,21 +4,7 @@
 #include "StringUtils.h"
 #include <algorithm>
 #include <chrono>
-#include <sstream>
-
-namespace {
-std::string sqlEscape(const std::string &s) {
-  std::string out;
-  out.reserve(s.size());
-  for (char c : s) {
-    if (c == '\'')
-      out += "''";
-    else
-      out += c;
-  }
-  return out;
-}
-} // namespace
+#include <sqlite3.h>
 
 DXClusterDataStore::DXClusterDataStore()
     : data_(std::make_shared<DXClusterData>()) {
@@ -35,35 +21,40 @@ void DXClusterDataStore::loadPersisted() {
                          cutoff.time_since_epoch())
                          .count();
 
-  std::string sql =
-      "SELECT tx_call, tx_grid, rx_call, rx_grid, mode, freq_khz, snr, tx_lat, "
-      "tx_lon, rx_lat, rx_lon, spotted_at FROM dx_spots WHERE spotted_at > " +
-      std::to_string(cutoffTs);
-
   std::lock_guard<std::mutex> lock(mutex_);
   auto newData = std::make_shared<DXClusterData>(*data_);
   newData->spots.clear();
 
-  db.query(sql, [this, &newData](const DatabaseManager::Row &row) {
-    if (row.size() < 12)
-      return true;
-    DXClusterSpot s;
-    s.txCall = row[0];
-    s.txGrid = row[1];
-    s.rxCall = row[2];
-    s.rxGrid = row[3];
-    s.mode = row[4];
-    s.freqKhz = StringUtils::safe_stod(row[5]);
-    s.snr = StringUtils::safe_stod(row[6]);
-    s.txLat = StringUtils::safe_stod(row[7]);
-    s.txLon = StringUtils::safe_stod(row[8]);
-    s.rxLat = StringUtils::safe_stod(row[9]);
-    s.rxLon = StringUtils::safe_stod(row[10]);
-    int64_t ts = std::stoll(row[11]);
-    s.spottedAt =
-        std::chrono::system_clock::time_point(std::chrono::seconds(ts));
-    newData->spots.push_back(s);
-    return true;
+  static const char *kSelectSql =
+      "SELECT tx_call, tx_grid, rx_call, rx_grid, mode, freq_khz, snr, tx_lat, "
+      "tx_lon, rx_lat, rx_lon, spotted_at FROM dx_spots WHERE spotted_at > ? ORDER BY spotted_at ASC";
+
+  db.execPrepared(kSelectSql, [cutoffTs, &newData](sqlite3_stmt *stmt) {
+    sqlite3_bind_int64(stmt, 1, cutoffTs);
+
+    auto col_str = [&](int col) -> std::string {
+      const char *p = reinterpret_cast<const char *>(sqlite3_column_text(stmt, col));
+      return p ? p : "";
+    };
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+      DXClusterSpot s;
+      s.txCall  = col_str(0);
+      s.txGrid  = col_str(1);
+      s.rxCall  = col_str(2);
+      s.rxGrid  = col_str(3);
+      s.mode    = col_str(4);
+      s.freqKhz = sqlite3_column_double(stmt, 5);
+      s.snr     = sqlite3_column_double(stmt, 6);
+      s.txLat   = sqlite3_column_double(stmt, 7);
+      s.txLon   = sqlite3_column_double(stmt, 8);
+      s.rxLat   = sqlite3_column_double(stmt, 9);
+      s.rxLon   = sqlite3_column_double(stmt, 10);
+      int64_t ts = sqlite3_column_int64(stmt, 11);
+      s.spottedAt =
+          std::chrono::system_clock::time_point(std::chrono::seconds(ts));
+      newData->spots.push_back(s);
+    }
   });
 
   data_ = newData;
@@ -73,12 +64,6 @@ void DXClusterDataStore::loadPersisted() {
 std::shared_ptr<const DXClusterData> DXClusterDataStore::snapshot() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return data_;
-}
-
-void DXClusterDataStore::set(const DXClusterData &data) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  data_ = std::make_shared<DXClusterData>(data);
-  // TODO: Full replace in DB? Usually we just add spots incrementally.
 }
 
 void DXClusterDataStore::addSpot(const DXClusterSpot &spot) {
@@ -107,16 +92,26 @@ void DXClusterDataStore::addSpot(const DXClusterSpot &spot) {
 
     // 2. Prune old spots from the same copy (in-place)
     auto now = std::chrono::system_clock::now();
-    auto maxAge = std::chrono::minutes(60);
-    newData->spots.erase(std::remove_if(newData->spots.begin(),
-                                        newData->spots.end(),
-                                        [&](const DXClusterSpot &spot_to_prune) {
-                                          return (now - spot_to_prune.spottedAt) > maxAge;
-                                        }),
-                         newData->spots.end());
-    
+    auto maxAge = std::chrono::minutes(maxAgeMinutes_);
+    newData->spots.erase(
+        std::remove_if(newData->spots.begin(), newData->spots.end(),
+                       [&](const DXClusterSpot &spot_to_prune) {
+                         return (now - spot_to_prune.spottedAt) > maxAge;
+                       }),
+        newData->spots.end());
+
+    // 3. Hard count cap — prevent unbounded growth on busy clusters (RPi
+    // safety)
+    static constexpr size_t kMaxDxSpots = 500;
+    if (newData->spots.size() > kMaxDxSpots)
+      newData->spots.erase(
+          newData->spots.begin(),
+          newData->spots.begin() +
+              static_cast<ptrdiff_t>(newData->spots.size() - kMaxDxSpots));
+
     // 3. Atomically swap the main pointer
     data_ = newData;
+    version_++;
   }
 
   // Persist to DB (outside the lock)
@@ -125,17 +120,26 @@ void DXClusterDataStore::addSpot(const DXClusterSpot &spot) {
                    s.spottedAt.time_since_epoch())
                    .count();
 
-  std::stringstream ss;
-  ss << "INSERT OR IGNORE INTO dx_spots (tx_call, tx_grid, rx_call, rx_grid, "
-        "mode, "
-        "freq_khz, snr, tx_lat, tx_lon, rx_lat, rx_lon, spotted_at) VALUES ('"
-     << sqlEscape(s.txCall) << "', '" << sqlEscape(s.txGrid) << "', '"
-     << sqlEscape(s.rxCall) << "', '" << sqlEscape(s.rxGrid) << "', '"
-     << sqlEscape(s.mode) << "', " << s.freqKhz << ", " << s.snr << ", "
-     << s.txLat << ", " << s.txLon << ", " << s.rxLat << ", " << s.rxLon << ", "
-     << ts << ")";
+  static const char *kInsertSql =
+      "INSERT OR IGNORE INTO dx_spots "
+      "(tx_call, tx_grid, rx_call, rx_grid, mode, "
+      "freq_khz, snr, tx_lat, tx_lon, rx_lat, rx_lon, spotted_at) "
+      "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)";
 
-  db.exec(ss.str());
+  db.execPrepared(kInsertSql, [&s, ts](sqlite3_stmt *stmt) {
+    sqlite3_bind_text(stmt, 1, s.txCall.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, s.txGrid.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, s.rxCall.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, s.rxGrid.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, s.mode.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_double(stmt, 6, s.freqKhz);
+    sqlite3_bind_double(stmt, 7, s.snr);
+    sqlite3_bind_double(stmt, 8, s.txLat);
+    sqlite3_bind_double(stmt, 9, s.txLon);
+    sqlite3_bind_double(stmt, 10, s.rxLat);
+    sqlite3_bind_double(stmt, 11, s.rxLon);
+    sqlite3_bind_int64(stmt, 12, ts);
+  });
 
   pruneOldSpots(); // This now only prunes the DB
 }
@@ -148,6 +152,7 @@ void DXClusterDataStore::setConnected(bool connected,
   newData->statusMsg = status;
   newData->lastUpdate = std::chrono::system_clock::now();
   data_ = newData;
+  version_++;
 }
 
 void DXClusterDataStore::clear() {
@@ -156,20 +161,55 @@ void DXClusterDataStore::clear() {
   newData->spots.clear();
   newData->lastUpdate = std::chrono::system_clock::now();
   data_ = newData;
+  version_++;
   DatabaseManager::instance().exec("DELETE FROM dx_spots");
+}
+
+void DXClusterDataStore::setMaxAgeMinutes(int minutes) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  maxAgeMinutes_ = std::clamp(minutes, 10, 60);
+}
+
+void DXClusterDataStore::pruneInMemory() {
+  auto now = std::chrono::system_clock::now();
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto maxAge = std::chrono::minutes(maxAgeMinutes_);
+  auto newData = std::make_shared<DXClusterData>(*data_);
+  auto before = newData->spots.size();
+  newData->spots.erase(
+      std::remove_if(newData->spots.begin(), newData->spots.end(),
+                     [&](const DXClusterSpot &s) {
+                       return (now - s.spottedAt) > maxAge;
+                     }),
+      newData->spots.end());
+  if (newData->spots.size() != before) {
+    data_ = newData;
+    version_++;
+  }
 }
 
 void DXClusterDataStore::pruneOldSpots() {
   // Prune DB only. In-memory pruning is now done in addSpot.
   auto now = std::chrono::system_clock::now();
-  auto maxAge = std::chrono::minutes(60);
+  auto maxAge = std::chrono::minutes(maxAgeMinutes_);
 
   int64_t cutoffTs = std::chrono::duration_cast<std::chrono::seconds>(
                          (now - maxAge).time_since_epoch())
                          .count();
-  std::string sql =
-      "DELETE FROM dx_spots WHERE spotted_at <= " + std::to_string(cutoffTs);
-  DatabaseManager::instance().exec(sql);
+  
+  static const char *kPruneSql = "DELETE FROM dx_spots WHERE spotted_at <= ?";
+  DatabaseManager::instance().execPrepared(kPruneSql, [cutoffTs](sqlite3_stmt *stmt) {
+    sqlite3_bind_int64(stmt, 1, cutoffTs);
+  });
+}
+
+void DXClusterDataStore::setSpots(const std::vector<DXClusterSpot> &spots) {
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto newData = std::make_shared<DXClusterData>(*data_);
+  newData->spots = spots;
+  newData->lastUpdate = std::chrono::system_clock::now();
+  data_ = newData;
+  version_++;
 }
 
 void DXClusterDataStore::selectSpot(const DXClusterSpot &spot) {
@@ -178,6 +218,7 @@ void DXClusterDataStore::selectSpot(const DXClusterSpot &spot) {
   newData->hasSelection = true;
   newData->selectedSpot = spot;
   data_ = newData;
+  version_++;
 }
 
 void DXClusterDataStore::clearSelection() {
@@ -185,4 +226,31 @@ void DXClusterDataStore::clearSelection() {
   auto newData = std::make_shared<DXClusterData>(*data_);
   newData->hasSelection = false;
   data_ = newData;
+  version_++;
+}
+
+void DXClusterDataStore::setWatchedCall(const std::string &call) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto newData = std::make_shared<DXClusterData>(*data_);
+  newData->watchedCall = call;
+  newData->watchedSpotted = false;
+  data_ = newData;
+  version_++;
+}
+
+void DXClusterDataStore::setWatchedSpotted(std::chrono::steady_clock::time_point when) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto newData = std::make_shared<DXClusterData>(*data_);
+  newData->watchedSpotted = true;
+  newData->watchedSpottedAt = when;
+  data_ = newData;
+  version_++;
+}
+
+void DXClusterDataStore::clearWatchedSpotted() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto newData = std::make_shared<DXClusterData>(*data_);
+  newData->watchedSpotted = false;
+  data_ = newData;
+  version_++;
 }

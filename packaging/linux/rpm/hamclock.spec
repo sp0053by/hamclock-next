@@ -1,6 +1,6 @@
 %define _unpackaged_files_terminate_build 0
 Name:           hamclock-next
-Version:        0.9.0
+Version:        1.6.0
 Release:        1%{?dist}
 Summary:        Amateur Radio Clock and Solar/Space Weather Dashboard
 
@@ -28,7 +28,10 @@ BuildRequires:  libXinerama-devel
 BuildRequires:  libcurl-devel
 BuildRequires:  openssl-devel
 BuildRequires:  libdrm-devel
+BuildRequires:  flite-devel
 %if 0%{?suse_version}
+BuildRequires:  libopenssl-3-devel
+BuildRequires:  libopenssl3
 BuildRequires:  libgbm-devel
 BuildRequires:  Mesa-libEGL-devel
 BuildRequires:  Mesa-libGLESv2-devel
@@ -52,6 +55,7 @@ models, satellite tracking, and more.
 
 %build
 %cmake \
+    -DHAMCLOCK_INSTALL_TYPE=RPM \
     -DENABLE_DEBUG_API=OFF \
     -DBUILD_SHARED_LIBS=OFF \
     -DCURL_DISABLE_INSTALL=ON \

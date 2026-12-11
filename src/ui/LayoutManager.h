@@ -23,6 +23,13 @@ public:
   }
 
   void setFidelityMode(bool on) { fidelityMode_ = on; }
+
+  void removeWidget(Widget *w) {
+    entries_.erase(
+        std::remove_if(entries_.begin(), entries_.end(),
+                       [w](const Entry &e) { return e.widget == w; }),
+        entries_.end());
+  }
   bool fidelityMode() const { return fidelityMode_; }
 
   void recalculate(int winW, int winH, int offX = 0, int offY = 0) {
@@ -86,6 +93,15 @@ public:
   int windowWidth() const { return winW_; }
   int windowHeight() const { return winH_; }
 
+  Widget *findWidgetByTypeId(const char *typeId) const {
+    for (const auto &e : entries_) {
+      if (e.widget && e.widget->typeId() == typeId) {
+        return e.widget;
+      }
+    }
+    return nullptr;
+  }
+
 private:
   // Canonical rects from hamclock_layout.md (800x480 logical coords).
   // Assigns exact pixel positions to each widget by registration order within
@@ -99,17 +115,23 @@ private:
     static constexpr SDL_Rect kTopBar[] = {
         {0, 0, 235, 148},   // TimePanel (Callsign+Clock+Aux)
         {235, 0, 160, 148}, // SpaceWx (Pane 1)
-        {405, 0, 160, 148}, // DX Cluster (Pane 2)
-        {575, 0, 160, 148}, // Live Spots (Pane 3)
-        {738, 0, 62, 148},  // BandCond (NCDXF/Status)
+        {395, 0, 160, 148}, // DX Cluster (Pane 2)
+        {555, 0, 160, 148}, // Live Spots (Pane 3)
+        {715, 0, 85, 148},  // BandCond (NCDXF/Status)
     };
     // SidePanel widgets (order: LocalPanel, DXSatPane)
     static constexpr SDL_Rect kSide[] = {
         {0, 148, 139, 147}, // LocalPanel (top half)
         {0, 295, 139, 185}, // DXSatPane (bottom half)
     };
+    static constexpr SDL_Rect kSideSingle = {0, 148, 139, 332}; // full height
     // MainStage
     static constexpr SDL_Rect kMain = {139, 149, 660, 330};
+
+    // Count SidePanel entries to pick single vs split layout
+    int nSide = 0;
+    for (auto &e : entries_)
+      if (e.zone == Zone::SidePanel) ++nSide;
 
     int topIdx = 0, sideIdx = 0;
     for (auto &entry : entries_) {
@@ -122,7 +144,8 @@ private:
         break;
       case Zone::SidePanel:
         if (sideIdx < static_cast<int>(std::size(kSide))) {
-          auto &r = kSide[sideIdx++];
+          SDL_Rect r = (nSide == 1) ? kSideSingle : kSide[sideIdx];
+          sideIdx++;
           entry.widget->onResize(r.x + offX, r.y + offY, r.w, r.h);
         }
         break;

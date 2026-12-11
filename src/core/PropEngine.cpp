@@ -84,7 +84,8 @@ double PropEngine::calculateReliability(double freqMhz, double distKm,
                                         double kIndex,
                                         const InterpolatedIonosonde &ionoData,
                                         double currentHour,
-                                        double signalMarginDb) {
+                                        double signalMarginDb,
+                                        double toa) {
   // Adjust ionosonde data for hour diff (if needed, simplified port)
   // For now, assume ionoData is "current" enough or has been adjusted.
   // Full VOACAP logic scales foF2 based on hour diff, but PropEngine usually
@@ -140,6 +141,18 @@ double PropEngine::calculateReliability(double freqMhz, double distKm,
     rel *= std::pow(0.92, hops - 1.0);
   }
 
+  // TOA penalty: if the angle required for this distance is below user minimum
+  // Assuming a reflection height of 300km (typical F2 layer)
+  double hopDist = distKm / std::max(1.0, hops);
+  double angleRad = std::atan2(300.0, hopDist / 2.0);
+  double angleDeg = angleRad * 180.0 / M_PI;
+
+  if (angleDeg < toa) {
+    // Penalty scales from 0.8 at just-below to 0.2 at far-below
+    double penalty = 1.0 - (toa - angleDeg) * 0.1;
+    rel *= std::max(0.2, penalty);
+  }
+
   if (std::abs(midLat) > 60.0) {
     rel *= 0.7;
     if (kIndex >= 3)
@@ -166,7 +179,7 @@ double PropEngine::calculateReliability(double freqMhz, double distKm,
   return std::min(99.0, std::max(0.0, rel));
 }
 
-double PropEngine::calculateTOA(double distKm, double muf, double freqMhz) {
+double PropEngine::calculateTOA(double distKm, double muf, double freqMhz, double minToa) {
   // No path if operating frequency exceeds MUF
   if (muf < 1.0 || freqMhz > muf * 1.05) return 0.0;
   if (distKm < 50.0) return 0.0; // TX vicinity — below minimum skip distance
@@ -181,6 +194,8 @@ double PropEngine::calculateTOA(double distKm, double muf, double freqMhz) {
   // Elevation angle at transmitter (flat-earth approximation)
   // el = arctan(2h / hopDist)
   double elDeg = std::atan2(2.0 * h, hopDist) * 180.0 / M_PI;
+
+  if (elDeg < minToa) return 0.0;
 
   return std::min(elDeg, 90.0);
 }
@@ -225,29 +240,47 @@ PropEngine::generateGrid(const PropPathParams &params, const SolarData &sw,
   std::tm *ptm = std::gmtime(&t);
   double utcHour = ptm->tm_hour + ptm->tm_min / 60.0;
 
-  // Pre-calculate ionosonde interpolation for the whole globe?
-  // No, do it per point (lazy) or maybe coarse grid?
-  // Per-point (660x330 = 217k) calls to interpolate() might be slow if
-  // interpolate loops 100 stations. IonosondeProvider::interpolate checks
-  // distances. Optimization: Cache standard ionosphere or use a coarse grid and
-  // lerp. For Phase 2, let's try direct per-pixel and see performance. If slow,
-  // we optimize.
-
-  // To speed up, we can skip ionosonde for points > 3000km from any station?
-  // Or just rely on the fallback in calculateMUF.
+  // Per-point ionosonde interpolation (660x330 = 217k calls).
+  // IonosondeProvider::interpolate checks distances and falls back to
+  // calculateMUF for points > 3000km from any station.
 
   for (int y = 0; y < MAP_H; ++y) {
     double lat = 90.0 - (y * 180.0 / MAP_H);
     for (int x = 0; x < MAP_W; ++x) {
       double lon = (x * 360.0 / MAP_W) - 180.0;
 
-      // Should we skip our own location? (dist=0)
+      // MUF-RT: show local foF2 × M(3000)F2 at this map point.
+      // TX-independent — matches original HamClock CM_MUF_RT (location-based).
+      if (outputType == 0) {
+        InterpolatedIonosonde ionoLocal;
+        if (ionoProvider)
+          ionoLocal = ionoProvider->interpolate(lat, lon);
+        double muf3000;
+        if (ionoLocal.stationsUsed > 0 && ionoLocal.foF2 > 0) {
+          // Use foF2 × M(3000) — matches original HamClock d_scale values.
+          // Do NOT use mufd: that is path-dependent (DE→DX distance), not a
+          // local ionospheric quantity suitable for a global MUF map.
+          muf3000 = ionoLocal.foF2 * ionoLocal.md;
+        } else {
+          // Solar model fallback for areas with no ionosonde coverage.
+          // Use LOCAL solar time (UTC + lon/15) so nightside areas get low values.
+          double localSolarHour = std::fmod(utcHour + lon / 15.0 + 24.0, 24.0);
+          double hourFactor = 1.0 + 0.4 * std::cos((localSolarHour - 14.0) * M_PI / 12.0);
+          double latFactor = std::max(0.1, 1.0 - std::abs(lat) / 150.0);
+          double foF2_est = 0.9 * std::sqrt(ssn + 15.0) * hourFactor * latFactor;
+          muf3000 = foF2_est * 3.0;
+        }
+        grid[y * MAP_W + x] = (float)std::max(0.0, std::min(35.0, muf3000));
+        continue;
+      }
+
+      // Path-based calculations (reliability, TOA)
       double dist = haversineKm(params.txLat, params.txLon, lat, lon);
+      if (params.path == 1) {
+        dist = 40075.0 - dist;
+      }
       if (dist < 10.0) {
-        // At TX location, 100% reliable or max MUF?
-        grid[y * MAP_W + x] = (outputType == 0) ? 50.0f
-                             : (outputType == 2) ? 0.0f
-                             : 100.0f;
+        grid[y * MAP_W + x] = (outputType == 2) ? 0.0f : 100.0f;
         continue;
       }
 
@@ -274,19 +307,28 @@ PropEngine::generateGrid(const PropPathParams &params, const SolarData &sw,
       double midLonDeg = midLam * 180.0 / M_PI;
 
       // Interpolate iono
-      // TODO: optimize access to provider?
-      // Actually, we can create a temporary IonosondeData struct with 0s if
-      // provider is null
       InterpolatedIonosonde iono;
       if (ionoProvider) {
-        // This is the bottleneck! 217k calls.
-        // We MUST optimize this in Phase 3 or use a 10-degree step.
-        // For now, let's assume we do it every 5th pixel and lerp?
-        // Or just do physics math.
-        // Let's rely on the fact that interpolate() inside provider is fast
-        // enough for now (it sorts 50 stations). 50 * 217k = 10 million ops.
-        // Doable in < 1 sec on modern CPU.
-        iono = ionoProvider->interpolate(midLatDeg, midLonDeg);
+        // Optimized access using a simple local cache for the current row
+        // since midLat/midLon change relatively slowly.
+        static thread_local InterpolatedIonosonde rowCache[MAP_W / 4 + 1];
+        static thread_local int cacheY = -1;
+        static thread_local double cacheTxLat = -999;
+        static thread_local double cacheTxLon = -999;
+
+        int cacheIdx = x / 4;
+        if (y != cacheY || params.txLat != cacheTxLat ||
+            params.txLon != cacheTxLon || x % 4 == 0) {
+          iono = ionoProvider->interpolate(midLatDeg, midLonDeg);
+          if (x % 4 == 0) {
+            rowCache[cacheIdx] = iono;
+            cacheY = y;
+            cacheTxLat = params.txLat;
+            cacheTxLon = params.txLon;
+          }
+        } else {
+          iono = rowCache[cacheIdx];
+        }
       }
 
       if (outputType == 0) {
@@ -298,13 +340,13 @@ PropEngine::generateGrid(const PropPathParams &params, const SolarData &sw,
         // TOA (take-off angle in degrees)
         double muf = calculateMUF(dist, midLatDeg, midLonDeg, utcHour, sfi,
                                   ssn, iono);
-        float val = (float)calculateTOA(dist, muf, params.mhz);
+        float val = (float)calculateTOA(dist, muf, params.mhz, params.toa);
         grid[y * MAP_W + x] = val;
       } else {
         // Reliability
         float val = (float)calculateReliability(
             params.mhz, dist, midLatDeg, midLonDeg, utcHour, sfi, ssn, kIndex,
-            iono, utcHour, marginDb);
+            iono, utcHour, marginDb, params.toa);
         grid[y * MAP_W + x] = val;
       }
     }

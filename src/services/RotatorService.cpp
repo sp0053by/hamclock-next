@@ -49,6 +49,7 @@ void RotatorService::stop() {
     return;
 
   running_ = false;
+  stopCv_.notify_all();
   disconnectFromRotator();
 
   if (pollThread_.joinable()) {
@@ -117,6 +118,7 @@ bool RotatorService::setPosition(double azimuth, double elevation) {
           elevation);
 
     // Update moving flag in store
+    if (!store_) return false;
     RotatorData data = store_->get();
     data.moving = true;
     store_->set(data);
@@ -146,6 +148,7 @@ bool RotatorService::stopRotator() {
     LOG_I("Rotator", "Stop command sent");
 
     // Update moving flag
+    if (!store_) return success;
     RotatorData data = store_->get();
     data.moving = false;
     store_->set(data);
@@ -177,16 +180,18 @@ void RotatorService::pollLoop() {
         connected_ = true;
 
         if (state_) {
+          std::lock_guard<std::mutex> lk(state_->servicesMutex);
           state_->services["Rotator"].ok = true;
           state_->services["Rotator"].lastError = "";
         }
       } else {
         // Connection failed, retry after delay
         if (state_) {
+          std::lock_guard<std::mutex> lk(state_->servicesMutex);
           state_->services["Rotator"].ok = false;
           state_->services["Rotator"].lastError = "Connection failed";
         }
-        std::this_thread::sleep_for(5s);
+        { std::unique_lock<std::mutex> lk(stopMutex_); stopCv_.wait_for(lk, std::chrono::seconds(5), [this]{ return !running_.load(); }); }
         continue;
       }
     }
@@ -205,6 +210,7 @@ void RotatorService::pollLoop() {
       store_->set(data);
 
       if (state_) {
+        std::lock_guard<std::mutex> lk(state_->servicesMutex);
         state_->services["Rotator"].ok = true;
         state_->services["Rotator"].lastSuccess =
             std::chrono::system_clock::now();
@@ -217,22 +223,24 @@ void RotatorService::pollLoop() {
       connected_ = false;
 
       if (state_) {
+        std::lock_guard<std::mutex> lk(state_->servicesMutex);
         state_->services["Rotator"].ok = false;
         state_->services["Rotator"].lastError = "Position query failed";
       }
 
       // Mark data as invalid
+      if (!store_) { std::unique_lock<std::mutex> lk(stopMutex_); stopCv_.wait_for(lk, std::chrono::seconds(5), [this]{ return !running_.load(); }); continue; }
       RotatorData data = store_->get();
       data.connected = false;
       data.valid = false;
       store_->set(data);
 
-      std::this_thread::sleep_for(5s);
+      { std::unique_lock<std::mutex> lk(stopMutex_); stopCv_.wait_for(lk, std::chrono::seconds(5), [this]{ return !running_.load(); }); }
       continue;
     }
 
     // Poll every 1000ms (1 Hz update rate)
-    std::this_thread::sleep_for(1000ms);
+    { std::unique_lock<std::mutex> lk(stopMutex_); stopCv_.wait_for(lk, std::chrono::milliseconds(1000), [this]{ return !running_.load(); }); }
 
     // Auto-tracking Loop
     if (connected_) {
@@ -242,9 +250,44 @@ void RotatorService::pollLoop() {
 
         // Only track if visible (elevation > 0)
         if (obs.elevation > 0) {
+          double azCmd = obs.azimuth;
+          double elCmd = obs.elevation;
+
+          // ---- Upover Mode -----------------------------------------------
+          // When a satellite passes near zenith (el would exceed 90°), a
+          // mechanical rotator cannot follow without wrapping az through
+          // north (a slow 360° slew).  The upover technique flips the dish
+          // through the zenith instead:
+          //   az = (az + 180) mod 360
+          //   el = 180 - el
+          // This keeps az movement to < 180° while the satellite transits.
+          // We arm the flip when we predict imminent zenith crossing and
+          // hold it until elevation decreases back below 80° (hysteresis).
+          if (config_.rotatorUpover) {
+            if (elCmd > 85.0 && !flipActive_) {
+              // Enter flip: dish dips through zenith
+              flipActive_ = true;
+              LOG_I("Rotator", "Upover flip engaged at el={:.1f}", elCmd);
+            } else if (elCmd < 70.0 && flipActive_) {
+              // Hysteresis: exit flip once well past zenith
+              flipActive_ = false;
+              LOG_I("Rotator", "Upover flip released at el={:.1f}", elCmd);
+            }
+          } else {
+            flipActive_ = false;
+          }
+
+          if (flipActive_) {
+            azCmd = std::fmod(azCmd + 180.0, 360.0);
+            elCmd = 180.0 - elCmd; // Mirror through zenith
+          }
+          // ----------------------------------------------------------------
+
+          if (!store_) continue;
           RotatorData current = store_->get();
-          double azErr = std::abs(obs.azimuth - current.azimuth);
-          double elErr = std::abs(obs.elevation - current.elevation);
+          current.flipActive = flipActive_;
+          double azErr = std::abs(azCmd - current.azimuth);
+          double elErr = std::abs(elCmd - current.elevation);
 
           // Handle 360 wrap-around for azimuth error
           if (azErr > 180.0)
@@ -252,12 +295,14 @@ void RotatorService::pollLoop() {
 
           // Deadband: 2.0 degrees
           if (azErr > 2.0 || elErr > 2.0) {
-            if (setAzEl(obs.azimuth, obs.elevation)) {
-              // Update store moving state
+            if (setAzEl(azCmd, elCmd)) {
               current.moving = true;
               store_->set(current);
             }
           }
+        } else {
+          // Satellite below horizon — reset flip state for next pass
+          flipActive_ = false;
         }
       }
     }
@@ -387,6 +432,10 @@ bool RotatorService::getAzEl(double &az, double &el) {
 
   // Try simple format first (most common)
   if (std::sscanf(response.c_str(), "%lf\n%lf", &azVal, &elVal) == 2) {
+    if (azVal < 0.0 || azVal > 360.0 || elVal < -90.0 || elVal > 90.0) {
+      LOG_W("Rotator", "az/el out of range: az={} el={}", azVal, elVal);
+      return false;
+    }
     az = azVal;
     el = elVal;
     return true;
@@ -395,6 +444,10 @@ bool RotatorService::getAzEl(double &az, double &el) {
   // Try verbose format
   if (std::sscanf(response.c_str(), "Azimuth: %lf\nElevation: %lf", &azVal,
                   &elVal) == 2) {
+    if (azVal < 0.0 || azVal > 360.0 || elVal < -90.0 || elVal > 90.0) {
+      LOG_W("Rotator", "az/el out of range: az={} el={}", azVal, elVal);
+      return false;
+    }
     az = azVal;
     el = elVal;
     return true;

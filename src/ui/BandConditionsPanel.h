@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../core/BandConditionsData.h"
+#include "../core/Theme.h"
 #include "FontManager.h"
 #include "Widget.h"
 #include <SDL.h>
@@ -17,6 +18,8 @@ public:
 
   // Semantic Debug API
   std::string getName() const override { return "BandConditions"; }
+  const char *typeId() const override { return "band_conditions"; }
+  std::string getDisplayName() const override { return "Band Cond"; }
   std::vector<std::string> getActions() const override { return {}; }
   SDL_Rect getActionRect(const std::string &action) const override;
   nlohmann::json getDebugData() const override;
@@ -27,9 +30,6 @@ private:
   BandConditionsData currentData_;
   bool dataValid_ = false;
 
-  SDL_Color colorForCondition(BandCondition cond);
+  SDL_Color colorForCondition(BandCondition cond, const ThemeColors &themes);
   const char *stringForCondition(BandCondition cond, bool shortForm = false) const;
-
-  int labelFontSize_ = 12;
-  int tableFontSize_ = 10;
 };

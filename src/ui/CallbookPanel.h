@@ -12,6 +12,9 @@ public:
   CallbookPanel(int x, int y, int w, int h, FontManager &fontMgr,
                 std::shared_ptr<CallbookStore> store);
 
+  std::string getName() const override { return "Callbook"; }
+  const char *typeId() const override { return "callbook"; }
+  std::string getDisplayName() const override { return "Callbook"; }
   void update() override;
   void render(SDL_Renderer *renderer) override;
   void onResize(int x, int y, int w, int h) override;
@@ -20,8 +23,4 @@ private:
   FontManager &fontMgr_;
   std::shared_ptr<CallbookStore> store_;
   CallbookData currentData_;
-
-  int titleSize_ = 14;
-  int nameSize_ = 18;
-  int infoSize_ = 12;
 };

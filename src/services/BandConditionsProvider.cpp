@@ -1,5 +1,7 @@
 #include "BandConditionsProvider.h"
+#include "../core/Logger.h"
 #include <chrono>
+#include <SDL.h>
 
 BandConditionsProvider::BandConditionsProvider(
     std::shared_ptr<SolarDataStore> solarStore,
@@ -7,14 +9,18 @@ BandConditionsProvider::BandConditionsProvider(
     : solarStore_(std::move(solarStore)), bandStore_(std::move(bandStore)) {}
 
 void BandConditionsProvider::update() {
+  lastFetchMs_ = SDL_GetTicks();
   SolarData solar = solarStore_->get();
-  if (!solar.valid)
+  if (!solar.valid) {
+    LOG_D("BandConditions", "Solar data not yet valid, skipping update");
     return;
+  }
+  LOG_D("BandConditions", "Updating band conditions: SFI={}, K={}", solar.sfi, solar.k_index);
 
   BandConditionsData data;
   // Common bands for propagation display
   static const std::vector<std::string> bands = {"80m", "40m", "20m", "15m",
-                                                 "10m"};
+                                                 "10m", "6m"};
 
   // Store the solar data used for calculations
   data.sfi = solar.sfi;
@@ -110,6 +116,20 @@ BandCondition BandConditionsProvider::calculate(int sfi, int k,
     if (sfi > 180)
       return BandCondition::GOOD;
     if (sfi > 140)
+      return BandCondition::FAIR;
+    return BandCondition::POOR;
+  }
+
+  if (band == "6m") {
+    if (!day)
+      return BandCondition::POOR;
+    if (k >= 5)
+      return BandCondition::POOR;
+    if (sfi > 200)
+      return BandCondition::EXCELLENT;
+    if (sfi > 150)
+      return BandCondition::GOOD;
+    if (sfi > 100)
       return BandCondition::FAIR;
     return BandCondition::POOR;
   }

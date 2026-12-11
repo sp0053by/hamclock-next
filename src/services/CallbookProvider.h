@@ -1,12 +1,13 @@
 #pragma once
 
+#include "ProviderBase.h"
 #include "../core/CallbookData.h"
 #include "../network/NetworkManager.h"
 #include <functional>
 #include <memory>
 #include <string>
 
-class CallbookProvider {
+class CallbookProvider : public ProviderBase {
 public:
   using DataCb = std::function<void(const CallbookData &data)>;
 
@@ -18,10 +19,4 @@ public:
 private:
   NetworkManager &net_;
   std::shared_ptr<CallbookStore> store_;
-
-  // Aggregation steps
-  void fetchCallook(const std::string &callsign, CallbookData &result,
-                    std::function<void()> onDone);
-  void fetchHamDB(const std::string &callsign, CallbookData &result,
-                  std::function<void()> onDone);
 };
